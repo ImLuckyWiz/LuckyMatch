@@ -2,8 +2,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use luckymatch_core::audio::{rms_level, TARGET_SAMPLE_RATE};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CaptureSource {
     Loopback,
     Mic,

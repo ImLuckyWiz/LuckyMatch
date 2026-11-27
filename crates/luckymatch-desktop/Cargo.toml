@@ -8,6 +8,8 @@ description = "Native GPUI desktop & floating overlay lyrics app for LuckyMatch"
 [dependencies]
 luckymatch-core = { path = "../luckymatch-core" }
 gpui = "0.2.2"
+serde.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 anyhow = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }

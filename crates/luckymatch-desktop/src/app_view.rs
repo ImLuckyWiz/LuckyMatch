@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -8,8 +10,8 @@ use gpui::{
     RenderImage, Rgba, SharedString, Task, Window,
 };
 use luckymatch_core::{
-    compute_song_end_trigger_sec, evaluate_lyrics, LyricsResult, LyricsSource, PlaybackClock,
-    RecognizedTrack, ReleaseInfo, SyllableProgress,
+    compute_song_end_trigger_sec, evaluate_lyrics, LuckyMatchConfig, LyricsKind, LyricsResult,
+    LyricsSource, PlaybackClock, RecognizedTrack, ReleaseInfo, SyllableProgress,
 };
 
 use crate::audio_capture::CaptureSource;
@@ -17,20 +19,53 @@ use crate::backend::{
     decode_bgra_image, spawn_backend, BackendCommand, BackendEvent, BackendHandle, BackendStatus,
     UpdateState,
 };
+use crate::settings::DesktopSettings;
+use crate::settings_view::{sanitize_clipboard_text, SettingsField};
 use crate::win32_window;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/branding/luckymatch-icon-1024.png");
+const DEFAULT_ACCENT_RGB: (u8, u8, u8) = (56, 189, 248);
+
+const SELECTABLE_PROVIDERS: [LyricsSource; 5] = [
+    LyricsSource::SpicyLyrics,
+    LyricsSource::Amll,
+    LyricsSource::NetEase,
+    LyricsSource::LrcLib,
+    LyricsSource::Custom,
+];
 
 pub struct LuckyMatchView {
-    focus_handle: FocusHandle,
+    pub(crate) focus_handle: FocusHandle,
     backend: BackendHandle,
     _poll_task: Task<()>,
     app_icon: Option<Arc<RenderImage>>,
+
+    pub(crate) settings: DesktopSettings,
+    pub(crate) settings_open: bool,
+    pub(crate) focused_field: Option<SettingsField>,
+    pub(crate) spotify_client_id_input: String,
+    pub(crate) spotify_client_secret_input: String,
+    pub(crate) spicy_lyrics_api_key_input: String,
+    pub(crate) show_spotify_secret: bool,
+    pub(crate) show_spicy_key: bool,
+    pub(crate) credentials_status: Option<(String, bool)>,
+    pending_credentials_save: bool,
+
+    pub(crate) cache_file_count: usize,
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) custom_dir: Option<PathBuf>,
 
     source: CaptureSource,
     auto_sync: bool,
     always_on_top: bool,
     compact_mode: bool,
+    overlay_hovered: bool,
+
+    provider_menu_open: bool,
+    selected_provider: Option<LyricsSource>,
+    fetching_provider: Option<LyricsSource>,
+    available_providers: HashMap<LyricsSource, LyricsKind>,
+    unavailable_providers: HashSet<LyricsSource>,
 
     status: BackendStatus,
     track: Option<RecognizedTrack>,
@@ -47,14 +82,21 @@ pub struct LuckyMatchView {
     last_frame_at: Instant,
     song_end_triggered: bool,
 
-    update_state: UpdateState,
+    pub(crate) update_state: UpdateState,
     update_dismissed: bool,
     pending_quit_for_update: bool,
 }
 
 impl LuckyMatchView {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let backend = spawn_backend();
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = DesktopSettings::load();
+        let backend = spawn_backend(
+            settings.default_source,
+            settings.auto_sync_on_launch,
+            settings.preferred_lyrics_provider,
+        );
+
+        win32_window::set_window_opacity(window, settings.active_opacity(false));
 
         // Lightweight poller wakes GPUI when background events arrive or while capturing.
         let poll_task = cx.spawn(async move |this, cx| loop {
@@ -81,22 +123,44 @@ impl LuckyMatchView {
             }
         });
 
+        let initial_source = settings.default_source;
+        let initial_auto_sync = settings.auto_sync_on_launch;
+
         Self {
             focus_handle: cx.focus_handle(),
             backend,
             _poll_task: poll_task,
             app_icon: decode_bgra_image(APP_ICON_PNG),
-            source: CaptureSource::Loopback,
-            auto_sync: true,
+            settings,
+            settings_open: false,
+            focused_field: None,
+            spotify_client_id_input: String::new(),
+            spotify_client_secret_input: String::new(),
+            spicy_lyrics_api_key_input: String::new(),
+            show_spotify_secret: false,
+            show_spicy_key: false,
+            credentials_status: None,
+            pending_credentials_save: false,
+            cache_file_count: 0,
+            cache_dir: None,
+            custom_dir: None,
+            source: initial_source,
+            auto_sync: initial_auto_sync,
             always_on_top: false,
             compact_mode: false,
+            overlay_hovered: false,
+            provider_menu_open: false,
+            selected_provider: None,
+            fetching_provider: None,
+            available_providers: HashMap::new(),
+            unavailable_providers: HashSet::new(),
             status: BackendStatus::Idle,
             track: None,
             clock: None,
             lyrics: None,
             cover_image: None,
             cover_url: None,
-            accent_rgb: (56, 189, 248),
+            accent_rgb: DEFAULT_ACCENT_RGB,
             visual_focus: 0.0,
             beat_level: 0.0,
             anim_started_at: Instant::now(),
@@ -111,6 +175,145 @@ impl LuckyMatchView {
 
     pub fn shutdown(&self) {
         let _ = self.backend.cmd_tx.send(BackendCommand::Shutdown);
+    }
+
+    fn apply_window_opacity(&self, window: &Window) {
+        win32_window::set_window_opacity(window, self.settings.active_opacity(self.compact_mode));
+    }
+
+    pub(crate) fn update_settings(
+        &mut self,
+        window: &mut Window,
+        mutate: impl FnOnce(&mut DesktopSettings),
+    ) {
+        let prev_height = self.settings.overlay_window_height();
+        mutate(&mut self.settings);
+        self.settings.clamp_in_place();
+        let _ = self.settings.save();
+
+        if let Some(clock) = &mut self.clock {
+            clock.hold_gap_sec = self.settings.hold_gap_sec;
+        }
+        self.apply_window_opacity(window);
+
+        if self.compact_mode {
+            let new_height = self.settings.overlay_window_height();
+            if (new_height - prev_height).abs() > 1.0 {
+                window.resize(size(px(560.0), px(new_height)));
+            }
+        }
+    }
+
+    pub(crate) fn set_preferred_provider(
+        &mut self,
+        provider: Option<LyricsSource>,
+        window: &mut Window,
+    ) {
+        self.update_settings(window, |s| {
+            s.preferred_lyrics_provider = provider;
+        });
+        let _ = self
+            .backend
+            .cmd_tx
+            .send(BackendCommand::SetPreferredProvider(provider));
+    }
+
+    pub(crate) fn clear_lyrics_cache(&self) {
+        let _ = self.backend.cmd_tx.send(BackendCommand::ClearLyricsCache);
+    }
+
+    fn open_settings(&mut self) {
+        self.settings_open = true;
+        self.provider_menu_open = false;
+        self.focused_field = None;
+        self.credentials_status = None;
+    }
+
+    pub(crate) fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.focused_field = None;
+    }
+
+    fn toggle_settings(&mut self) {
+        if self.settings_open {
+            self.close_settings();
+        } else {
+            self.open_settings();
+        }
+    }
+
+    fn field_mut(&mut self, field: SettingsField) -> &mut String {
+        match field {
+            SettingsField::SpotifyClientId => &mut self.spotify_client_id_input,
+            SettingsField::SpotifyClientSecret => &mut self.spotify_client_secret_input,
+            SettingsField::SpicyLyricsApiKey => &mut self.spicy_lyrics_api_key_input,
+        }
+    }
+
+    pub(crate) fn toggle_secret_visibility(&mut self, field: SettingsField) {
+        match field {
+            SettingsField::SpotifyClientSecret => {
+                self.show_spotify_secret = !self.show_spotify_secret;
+            }
+            SettingsField::SpicyLyricsApiKey => {
+                self.show_spicy_key = !self.show_spicy_key;
+            }
+            SettingsField::SpotifyClientId => {}
+        }
+    }
+
+    pub(crate) fn clear_field(&mut self, field: SettingsField) {
+        self.field_mut(field).clear();
+        self.credentials_status = None;
+    }
+
+    pub(crate) fn paste_into_field(&mut self, field: SettingsField, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+            let clean = sanitize_clipboard_text(&text);
+            if !clean.is_empty() {
+                self.field_mut(field).push_str(&clean);
+                self.credentials_status = None;
+            }
+        }
+    }
+
+    pub(crate) fn save_credentials(&mut self) {
+        let trim_opt = |s: &str| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        };
+        let cfg = LuckyMatchConfig {
+            spotify_client_id: trim_opt(&self.spotify_client_id_input),
+            spotify_client_secret: trim_opt(&self.spotify_client_secret_input),
+            spicy_lyrics_api_key: trim_opt(&self.spicy_lyrics_api_key_input),
+            cache_dir: self.cache_dir.clone(),
+            custom_lyrics_dir: self.custom_dir.clone(),
+        };
+        self.pending_credentials_save = true;
+        self.credentials_status = Some(("Saving…".to_string(), false));
+        let _ = self.backend.cmd_tx.send(BackendCommand::ReloadConfig(cfg));
+    }
+
+    fn select_lyrics_provider(&mut self, choice: Option<LyricsSource>) {
+        self.provider_menu_open = false;
+        self.selected_provider = choice;
+        match choice {
+            None => {
+                self.fetching_provider = None;
+            }
+            Some(src) => {
+                self.unavailable_providers.remove(&src);
+                if self.available_providers.contains_key(&src) {
+                    self.fetching_provider = None;
+                } else {
+                    self.fetching_provider = Some(src);
+                }
+            }
+        }
+        let _ = self
+            .backend
+            .cmd_tx
+            .send(BackendCommand::SelectLyricsProvider(choice));
     }
 
     fn drain_backend_events(&mut self) -> bool {
@@ -168,14 +371,19 @@ impl LuckyMatchView {
                                     self.pending_seek_candidate = Some((measured, Instant::now()));
                                 }
                             }
+                            existing_clock.hold_gap_sec = self.settings.hold_gap_sec;
                         } else {
-                            self.clock = Some(track.clock.clone());
+                            let mut clock = track.clock.clone();
+                            clock.hold_gap_sec = self.settings.hold_gap_sec;
+                            self.clock = Some(clock);
                             self.pending_seek_candidate = None;
                         }
                         self.track = Some(track);
                         self.reset_song_end_if_before_trigger();
                     } else {
-                        self.clock = Some(track.clock.clone());
+                        let mut clock = track.clock.clone();
+                        clock.hold_gap_sec = self.settings.hold_gap_sec;
+                        self.clock = Some(clock);
                         self.track = Some(track);
                         self.lyrics = None;
                         self.cover_image = None;
@@ -183,18 +391,75 @@ impl LuckyMatchView {
                         self.visual_focus = 0.0;
                         self.pending_seek_candidate = None;
                         self.song_end_triggered = false;
+                        self.provider_menu_open = false;
+                        self.selected_provider = None;
+                        self.fetching_provider = None;
+                        self.available_providers.clear();
+                        self.unavailable_providers.clear();
                         self.maybe_defer_mid_song_reverify();
                     }
                 }
-                BackendEvent::LyricsUpdated(res) => {
-                    let should_replace = self
-                        .lyrics
-                        .as_ref()
-                        .is_none_or(|existing| res.quality_score() > existing.quality_score());
+                BackendEvent::LyricsUpdated {
+                    result,
+                    force_replace,
+                } => {
+                    if self.fetching_provider == Some(result.source) {
+                        self.fetching_provider = None;
+                    }
+                    self.unavailable_providers.remove(&result.source);
+                    let should_replace = force_replace
+                        || self
+                            .lyrics
+                            .as_ref()
+                            .is_none_or(|existing| result.quality_score() > existing.quality_score());
                     if should_replace {
-                        self.lyrics = Some(res);
+                        self.lyrics = Some(result);
                         self.reset_song_end_if_before_trigger();
                     }
+                }
+                BackendEvent::LyricsProvidersUpdated(list) => {
+                    self.available_providers.clear();
+                    for (src, kind) in list {
+                        self.available_providers.insert(src, kind);
+                        self.unavailable_providers.remove(&src);
+                    }
+                }
+                BackendEvent::LyricsProviderUnavailable(src) => {
+                    if self.fetching_provider == Some(src) {
+                        self.fetching_provider = None;
+                    }
+                    if self.selected_provider == Some(src) {
+                        self.selected_provider = None;
+                    }
+                    self.unavailable_providers.insert(src);
+                }
+                BackendEvent::ConfigLoaded(cfg) => {
+                    self.spotify_client_id_input =
+                        cfg.spotify_client_id.clone().unwrap_or_default();
+                    self.spotify_client_secret_input =
+                        cfg.spotify_client_secret.clone().unwrap_or_default();
+                    self.spicy_lyrics_api_key_input =
+                        cfg.spicy_lyrics_api_key.clone().unwrap_or_default();
+                    self.cache_dir = cfg.cache_dir.clone();
+                    self.custom_dir = cfg.custom_lyrics_dir.clone();
+                    if self.pending_credentials_save {
+                        self.pending_credentials_save = false;
+                        self.credentials_status =
+                            Some(("Saved & reloaded".to_string(), false));
+                    }
+                }
+                BackendEvent::ConfigSaveError(err) => {
+                    self.pending_credentials_save = false;
+                    self.credentials_status = Some((truncate_str(&err, 44), true));
+                }
+                BackendEvent::CacheStatus {
+                    count,
+                    cache_dir,
+                    custom_dir,
+                } => {
+                    self.cache_file_count = count;
+                    self.cache_dir = cache_dir;
+                    self.custom_dir = custom_dir;
                 }
                 BackendEvent::CoverLoaded {
                     art_url,
@@ -226,7 +491,7 @@ impl LuckyMatchView {
         any
     }
 
-    fn check_for_updates(&mut self) {
+    pub(crate) fn check_for_updates(&mut self) {
         if matches!(
             self.update_state,
             UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Launching { .. }
@@ -243,7 +508,7 @@ impl LuckyMatchView {
             .send(BackendCommand::CheckForUpdates { manual: true });
     }
 
-    fn install_update(&mut self, release: ReleaseInfo) {
+    pub(crate) fn install_update(&mut self, release: ReleaseInfo) {
         self.update_dismissed = false;
         let _ = self
             .backend
@@ -385,11 +650,14 @@ impl LuckyMatchView {
 
     fn toggle_compact(&mut self, window: &mut Window) {
         self.compact_mode = !self.compact_mode;
+        self.provider_menu_open = false;
         if self.compact_mode {
-            window.resize(size(px(560.0), px(250.0)));
+            let h = self.settings.overlay_window_height();
+            window.resize(size(px(560.0), px(h)));
         } else {
             window.resize(size(px(560.0), px(720.0)));
         }
+        self.apply_window_opacity(window);
     }
 
     fn nudge_offset(&mut self, delta: f64) {
@@ -434,7 +702,99 @@ impl LuckyMatchView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.keystroke.key.as_str() {
+        let key = event.keystroke.key.as_str();
+        let mods = &event.keystroke.modifiers;
+
+        if key == "escape" {
+            if self.focused_field.is_some() {
+                self.focused_field = None;
+                cx.notify();
+                return;
+            }
+            if self.settings_open {
+                self.close_settings();
+                cx.notify();
+                return;
+            }
+            if self.provider_menu_open {
+                self.provider_menu_open = false;
+                cx.notify();
+                return;
+            }
+            return;
+        }
+
+        // Handle typing inside a focused Settings text field (suppressing karaoke hotkeys).
+        if let Some(field) = self.focused_field {
+            if key == "backspace" {
+                if mods.control || mods.platform {
+                    self.field_mut(field).clear();
+                } else {
+                    self.field_mut(field).pop();
+                }
+                self.credentials_status = None;
+                cx.notify();
+                return;
+            }
+            if key == "tab" {
+                self.focused_field = Some(if mods.shift {
+                    field.prev()
+                } else {
+                    field.next()
+                });
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                self.save_credentials();
+                cx.notify();
+                return;
+            }
+            if (mods.control || mods.platform) && key.eq_ignore_ascii_case("v") {
+                self.paste_into_field(field, cx);
+                cx.notify();
+                return;
+            }
+            if (mods.control || mods.platform) && key.eq_ignore_ascii_case("u") {
+                self.clear_field(field);
+                cx.notify();
+                return;
+            }
+            if !mods.control && !mods.alt && !mods.platform {
+                if let Some(ch) = &event.keystroke.key_char {
+                    let clean = sanitize_clipboard_text(ch);
+                    if !clean.is_empty() {
+                        self.field_mut(field).push_str(&clean);
+                        self.credentials_status = None;
+                        cx.notify();
+                        return;
+                    }
+                } else if key.chars().count() == 1 {
+                    let ch = if mods.shift {
+                        key.to_uppercase()
+                    } else {
+                        key.to_string()
+                    };
+                    self.field_mut(field).push_str(&ch);
+                    self.credentials_status = None;
+                    cx.notify();
+                    return;
+                }
+            }
+            return;
+        }
+
+        // Suppress karaoke hotkeys while Settings modal is open.
+        if self.settings_open {
+            if key == "," {
+                self.close_settings();
+                cx.notify();
+            }
+            return;
+        }
+
+        match key {
+            "," => self.open_settings(),
             "r" => self.trigger_identify(),
             "[" => self.nudge_offset(-0.2),
             "]" => self.nudge_offset(0.2),
@@ -449,8 +809,16 @@ impl LuckyMatchView {
         cx.notify();
     }
 
-    fn accent_color(&self, alpha: f32) -> Rgba {
-        let (r, g, b) = self.accent_rgb;
+    fn effective_accent_rgb(&self) -> (u8, u8, u8) {
+        if self.settings.dynamic_accent {
+            self.accent_rgb
+        } else {
+            DEFAULT_ACCENT_RGB
+        }
+    }
+
+    pub(crate) fn accent_color(&self, alpha: f32) -> Rgba {
+        let (r, g, b) = self.effective_accent_rgb();
         Rgba {
             r: r as f32 / 255.0,
             g: g as f32 / 255.0,
@@ -460,7 +828,7 @@ impl LuckyMatchView {
     }
 
     fn backdrop_top(&self) -> Rgba {
-        let (r, g, b) = self.accent_rgb;
+        let (r, g, b) = self.effective_accent_rgb();
         let mix = 0.22f32;
         let base_r = 0x0d as f32 / 255.0;
         let base_g = 0x0f as f32 / 255.0;
@@ -477,6 +845,7 @@ impl LuckyMatchView {
         let (status_label, status_color) = self.status_badge();
         let accent_bg = self.accent_color(0.28);
         let accent_border = self.accent_color(0.75);
+        let show_status_badge = !(self.compact_mode && self.settings.hide_overlay_badges);
 
         div()
             .h(px(38.0))
@@ -513,16 +882,18 @@ impl LuckyMatchView {
                             .text_color(rgb(0xffffff))
                             .child("LuckyMatch"),
                     )
-                    .child(
-                        div()
-                            .px_2()
-                            .py(px(2.0))
-                            .rounded_full()
-                            .bg(rgba(0xffffff10))
-                            .text_xs()
-                            .text_color(status_color)
-                            .child(status_label),
-                    ),
+                    .when(show_status_badge, |d| {
+                        d.child(
+                            div()
+                                .px_2()
+                                .py(px(2.0))
+                                .rounded_full()
+                                .bg(rgba(0xffffff10))
+                                .text_xs()
+                                .text_color(status_color)
+                                .child(status_label),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -552,6 +923,21 @@ impl LuckyMatchView {
                             }),
                         ))
                     })
+                    .child(pill_button(
+                        "toggle-settings",
+                        if self.compact_mode {
+                            "⚙"
+                        } else {
+                            "⚙ Settings"
+                        },
+                        self.settings_open,
+                        accent_bg,
+                        accent_border,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_settings();
+                            cx.notify();
+                        }),
+                    ))
                     .child(pill_button(
                         "toggle-compact",
                         if self.compact_mode { "Full" } else { "Overlay" },
@@ -820,7 +1206,17 @@ impl LuckyMatchView {
         }
     }
 
-    fn render_header(&self, pos_sec: f64) -> impl IntoElement {
+    fn source_pill_label(&self) -> SharedString {
+        if let Some(fetching) = self.fetching_provider {
+            return format!("Fetching {}… ▾", source_label(fetching)).into();
+        }
+        match &self.lyrics {
+            Some(l) => format!("{} • {:?} ▾", source_label(l.source), l.document.kind).into(),
+            None => "Searching lyrics… ▾".into(),
+        }
+    }
+
+    fn render_header(&self, pos_sec: f64, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(track) = &self.track else {
             return div().into_any_element();
         };
@@ -828,12 +1224,10 @@ impl LuckyMatchView {
         let title = track.recognition.title.clone();
         let artist = track.recognition.artist.clone();
         let album = track.recognition.album.clone();
-        let source_pill: SharedString = match &self.lyrics {
-            Some(l) => format!("{} • {:?}", source_label(l.source), l.document.kind).into(),
-            None => "Searching lyrics...".into(),
-        };
+        let source_pill = self.source_pill_label();
 
         if self.compact_mode {
+            let show_badges = !self.settings.hide_overlay_badges;
             return div()
                 .w_full()
                 .px_4()
@@ -862,10 +1256,42 @@ impl LuckyMatchView {
                 )
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(rgba(0xffffff88))
-                        .whitespace_nowrap()
-                        .child(format_clock(pos_sec)),
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .when(show_badges, |d| {
+                            d.child(
+                                div()
+                                    .id("overlay-source-pill")
+                                    .px_2()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(self.accent_color(0.22))
+                                    .border_1()
+                                    .border_color(if self.provider_menu_open {
+                                        self.accent_color(0.8)
+                                    } else {
+                                        self.accent_color(0.35)
+                                    })
+                                    .hover(|s| s.bg(self.accent_color(0.35)))
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(rgb(0xe2e8f0))
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.provider_menu_open = !this.provider_menu_open;
+                                        cx.notify();
+                                    }))
+                                    .child(source_pill),
+                            )
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(0xffffff88))
+                                .whitespace_nowrap()
+                                .child(format_clock(pos_sec)),
+                        ),
                 )
                 .into_any_element();
         }
@@ -921,12 +1347,30 @@ impl LuckyMatchView {
                                     .gap_2()
                                     .child(
                                         div()
-                                            .px_2()
-                                            .py(px(2.0))
+                                            .id("lyrics-source-pill")
+                                            .px_2p5()
+                                            .py(px(2.5))
                                             .rounded_full()
-                                            .bg(self.accent_color(0.22))
+                                            .bg(self.accent_color(if self.provider_menu_open {
+                                                0.36
+                                            } else {
+                                                0.22
+                                            }))
+                                            .border_1()
+                                            .border_color(if self.provider_menu_open {
+                                                self.accent_color(0.85)
+                                            } else {
+                                                self.accent_color(0.35)
+                                            })
+                                            .hover(|s| s.bg(self.accent_color(0.34)))
+                                            .cursor_pointer()
                                             .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(0xe2e8f0))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.provider_menu_open = !this.provider_menu_open;
+                                                cx.notify();
+                                            }))
                                             .child(source_pill),
                                     ),
                             ),
@@ -952,6 +1396,207 @@ impl LuckyMatchView {
                     ),
             )
             .into_any_element()
+    }
+
+    fn render_provider_dropdown(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_source = self.lyrics.as_ref().map(|l| l.source);
+        let accent_bg = self.accent_color(0.24);
+        let accent_border = self.accent_color(0.75);
+        let top_offset = if self.compact_mode { 76.0 } else { 132.0 };
+
+        let mut menu = div()
+            .id("provider-dropdown-card")
+            .w(px(250.0))
+            .p_1p5()
+            .rounded_lg()
+            .bg(rgba(0x0d111af7))
+            .border_1()
+            .border_color(rgba(0xffffff24))
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            });
+
+        // Auto (Best) row
+        let auto_selected = self.selected_provider.is_none();
+        let auto_badge: SharedString = match self.lyrics.as_ref() {
+            Some(l) if auto_selected => format!("{:?}", l.document.kind).into(),
+            _ => "Best".into(),
+        };
+        menu = menu.child(
+            div()
+                .id("provider-opt-auto")
+                .w_full()
+                .px_2p5()
+                .py(px(6.0))
+                .rounded_md()
+                .border_1()
+                .border_color(if auto_selected {
+                    accent_border
+                } else {
+                    rgba(0x00000000)
+                })
+                .bg(if auto_selected {
+                    accent_bg
+                } else {
+                    rgba(0x00000000)
+                })
+                .hover(|s| s.bg(rgba(0xffffff16)))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_between()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.select_lyrics_provider(None);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(if auto_selected {
+                            FontWeight::BOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(rgb(0xffffff))
+                        .child("Auto (Best)"),
+                )
+                .child(
+                    div()
+                        .px_1p5()
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(rgba(0xffffff14))
+                        .text_xs()
+                        .text_color(rgba(0xffffffbb))
+                        .child(auto_badge),
+                ),
+        );
+
+        // Specific provider rows
+        for src in SELECTABLE_PROVIDERS {
+            let is_pinned = self.selected_provider == Some(src);
+            let is_active = is_pinned || (self.selected_provider.is_none() && active_source == Some(src));
+            let is_fetching = self.fetching_provider == Some(src);
+            let detected_kind = self.available_providers.get(&src).copied();
+            let is_unavailable = self.unavailable_providers.contains(&src);
+
+            let (badge_text, badge_color) = if is_fetching {
+                ("Fetching…", rgb(0xfacc15))
+            } else if let Some(kind) = detected_kind {
+                match kind {
+                    LyricsKind::Syllable => ("Syllable", rgb(0x4ade80)),
+                    LyricsKind::Line => ("Line", rgb(0x38bdf8)),
+                    LyricsKind::Static => ("Static", rgba(0xffffff88)),
+                }
+            } else if is_unavailable {
+                ("Not found", rgb(0xf87171))
+            } else {
+                ("Fetch", rgba(0xffffff77))
+            };
+
+            let row_id: &'static str = match src {
+                LyricsSource::SpicyLyrics => "provider-opt-spicy",
+                LyricsSource::Amll => "provider-opt-amll",
+                LyricsSource::NetEase => "provider-opt-netease",
+                LyricsSource::LrcLib => "provider-opt-lrclib",
+                LyricsSource::Custom => "provider-opt-custom",
+                LyricsSource::Cache => "provider-opt-cache",
+            };
+
+            menu = menu.child(
+                div()
+                    .id(row_id)
+                    .w_full()
+                    .px_2p5()
+                    .py(px(6.0))
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if is_pinned {
+                        accent_border
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .bg(if is_pinned {
+                        accent_bg
+                    } else if is_active {
+                        rgba(0xffffff0c)
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .hover(|s| s.bg(rgba(0xffffff16)))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.select_lyrics_provider(Some(src));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(if is_active {
+                                        FontWeight::BOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if is_active {
+                                        rgb(0xffffff)
+                                    } else {
+                                        rgba(0xffffffcc)
+                                    })
+                                    .child(source_label(src)),
+                            )
+                            .when(is_active, |d| {
+                                d.child(
+                                    div()
+                                        .size(px(5.0))
+                                        .rounded_full()
+                                        .bg(self.accent_color(0.95)),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .px_1p5()
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(rgba(0xffffff10))
+                            .text_xs()
+                            .text_color(badge_color)
+                            .child(badge_text),
+                    ),
+            );
+        }
+
+        div()
+            .id("provider-dropdown-overlay")
+            .absolute()
+            .inset_0()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.provider_menu_open = false;
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(top_offset))
+                    .when(self.compact_mode, |d| d.right(px(16.0)))
+                    .when(!self.compact_mode, |d| d.left(px(82.0)))
+                    .child(menu),
+            )
     }
 
     fn render_cover_thumb(&self, size_px: f32) -> impl IntoElement {
@@ -1010,13 +1655,22 @@ impl LuckyMatchView {
                 .into_any_element();
         };
 
-        let hold_gap = self.clock.as_ref().map_or(2.5, |c| c.hold_gap_sec);
+        let hold_gap = self.settings.hold_gap_sec;
         let snap = evaluate_lyrics(&res.document, pos_sec, hold_gap);
         let target_focus = snap.focus_index.unwrap_or(0);
 
-        let (prev_count, next_count) = if self.compact_mode { (0, 1) } else { (2, 3) };
+        let (prev_count, next_count) = if self.compact_mode {
+            (
+                self.settings.overlay_prev_lines,
+                self.settings.overlay_next_lines,
+            )
+        } else {
+            (2, 3)
+        };
         let start = target_focus.saturating_sub(prev_count);
         let end = (target_focus + next_count + 1).min(res.document.lines.len());
+
+        let scale = self.settings.font_scale;
 
         // Subtle animated vertical slide offset around the focus index.
         let focus_delta = (target_focus as f32 - self.visual_focus).clamp(-1.5, 1.5);
@@ -1032,10 +1686,10 @@ impl LuckyMatchView {
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(if self.compact_mode { 10.0 } else { 16.0 }))
+            .gap(px((if self.compact_mode { 10.0 } else { 16.0 }) * scale.min(1.15)))
             .mt(slide_offset);
 
-        if snap.in_instrumental_gap {
+        if snap.in_instrumental_gap && self.settings.show_instrumental_dots {
             list = list.child(render_instrumental_dots(pos_sec, self.accent_color(0.95)));
         }
 
@@ -1055,9 +1709,10 @@ impl LuckyMatchView {
                         d.items_end()
                     });
 
+                let lead_px = (if self.compact_mode { 22.0 } else { 27.0 }) * scale;
                 active_box = active_box.child(render_syllable_line(
                     &snap.lead_syllables,
-                    if self.compact_mode { 22.0 } else { 27.0 },
+                    lead_px,
                     FontWeight::BOLD,
                     rgb(0xffffff),
                     rgba(0xffffff4d),
@@ -1065,26 +1720,30 @@ impl LuckyMatchView {
                     true,
                 ));
 
-                for bg in &snap.background_lines {
-                    active_box = active_box.child(render_syllable_line(
-                        bg,
-                        if self.compact_mode { 15.0 } else { 17.0 },
-                        FontWeight::SEMIBOLD,
-                        rgb(0x9be7ff),
-                        rgba(0x9be7ff44),
-                        line.opposite_aligned && !self.compact_mode,
-                        false,
-                    ));
+                if self.settings.show_background_vocals {
+                    let bg_px = (if self.compact_mode { 15.0 } else { 17.0 }) * scale;
+                    for bg in &snap.background_lines {
+                        active_box = active_box.child(render_syllable_line(
+                            bg,
+                            bg_px,
+                            FontWeight::SEMIBOLD,
+                            rgb(0x9be7ff),
+                            rgba(0x9be7ff44),
+                            line.opposite_aligned && !self.compact_mode,
+                            false,
+                        ));
+                    }
                 }
 
                 list = list.child(active_box);
             } else {
-                let (font_px, opacity) = match dist {
+                let (base_font_px, opacity) = match dist {
                     0 => (if self.compact_mode { 20.0 } else { 23.0 }, 0.72),
                     1 => (if self.compact_mode { 15.0 } else { 19.0 }, 0.44),
                     2 => (16.5, 0.24),
                     _ => (15.0, 0.13),
                 };
+                let font_px = base_font_px * scale;
                 let past = snap.active_index.is_some_and(|a| idx < a);
                 let final_alpha = if past { opacity * 0.72 } else { opacity };
 
@@ -1389,8 +2048,8 @@ impl Render for LuckyMatchView {
 
         let pos_sec = self.clock.as_ref().map_or(0.0, |c| c.position_now());
 
-        if let (Some(res), Some(clock)) = (&self.lyrics, &self.clock) {
-            let snap = evaluate_lyrics(&res.document, pos_sec, clock.hold_gap_sec);
+        if let (Some(res), Some(_clock)) = (&self.lyrics, &self.clock) {
+            let snap = evaluate_lyrics(&res.document, pos_sec, self.settings.hold_gap_sec);
             let target = snap.focus_index.unwrap_or(0) as f32;
             let alpha = 1.0 - (-10.0 * dt).exp();
             self.visual_focus += (target - self.visual_focus) * alpha;
@@ -1405,10 +2064,23 @@ impl Render for LuckyMatchView {
             window.request_animation_frame();
         }
 
+        let show_controls = !(self.compact_mode
+            && self.settings.auto_hide_overlay_controls
+            && !self.overlay_hovered
+            && !self.settings_open
+            && !self.provider_menu_open);
+
         div()
             .id("luckymatch-root")
+            .relative()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.overlay_hovered != *hovered {
+                    this.overlay_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -1420,13 +2092,20 @@ impl Render for LuckyMatchView {
             .text_color(rgb(0xffffff))
             .child(self.render_titlebar(cx))
             .child(self.render_update_banner(cx))
-            .child(self.render_header(pos_sec))
+            .child(self.render_header(pos_sec, cx))
             .child(self.render_lyrics_stage(pos_sec, cx))
-            .child(self.render_controls(cx))
+            .when(show_controls, |d| d.child(self.render_controls(cx)))
+            .when(
+                self.provider_menu_open && self.track.is_some() && !self.settings_open,
+                |d| d.child(self.render_provider_dropdown(cx)),
+            )
+            .when(self.settings_open, |d| {
+                d.child(self.render_settings_modal(cx))
+            })
     }
 }
 
-fn pill_button(
+pub(crate) fn pill_button(
     id: &'static str,
     label: impl Into<SharedString>,
     active: bool,
@@ -1608,7 +2287,7 @@ fn format_clock(sec: f64) -> String {
     format!("{mins:02}:{rem:02}")
 }
 
-fn source_label(src: LyricsSource) -> &'static str {
+pub(crate) fn source_label(src: LyricsSource) -> &'static str {
     match src {
         LyricsSource::Custom => "Custom",
         LyricsSource::Cache => "Cache",

@@ -1,18 +1,20 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc as std_mpsc, Arc};
+use std::sync::{mpsc as std_mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use image::Frame;
 use luckymatch_core::{
-    check_latest_release, download_asset_to_file, LuckyMatchConfig, LuckyMatchEngine,
-    LyricsQuery, LyricsResult, RecognizedTrack, ReleaseInfo, UpdateCheckResult,
+    check_latest_release, download_asset_to_file, LuckyMatchConfig, LuckyMatchEngine, LyricsKind,
+    LyricsQuery, LyricsResult, LyricsSource, RecognizedTrack, ReleaseInfo, UpdateCheckResult,
 };
 use smallvec::SmallVec;
 use tokio::sync::mpsc as tokio_mpsc;
 
 use crate::audio_capture::{capture_clip, CaptureSource, StreamingCapture};
+use crate::settings::save_desktop_credentials;
 
 const AUTO_SYNC_CAPTURE_SECONDS: f32 = 10.5;
 const PROGRESSIVE_WINDOW_SECONDS: f32 = 12.0;
@@ -70,6 +72,10 @@ pub enum BackendCommand {
     SetAutoSync(bool),
     SetPlaybackPaused(bool),
     DeferMidSongReverify,
+    SelectLyricsProvider(Option<LyricsSource>),
+    SetPreferredProvider(Option<LyricsSource>),
+    ReloadConfig(LuckyMatchConfig),
+    ClearLyricsCache,
     CheckForUpdates { manual: bool },
     InstallUpdate(ReleaseInfo),
     Shutdown,
@@ -83,7 +89,19 @@ pub enum BackendEvent {
         is_manual: bool,
         force_resync: bool,
     },
-    LyricsUpdated(LyricsResult),
+    LyricsUpdated {
+        result: LyricsResult,
+        force_replace: bool,
+    },
+    LyricsProvidersUpdated(Vec<(LyricsSource, LyricsKind)>),
+    LyricsProviderUnavailable(LyricsSource),
+    ConfigLoaded(LuckyMatchConfig),
+    ConfigSaveError(String),
+    CacheStatus {
+        count: usize,
+        cache_dir: Option<PathBuf>,
+        custom_dir: Option<PathBuf>,
+    },
     CoverLoaded {
         art_url: String,
         image: Arc<RenderImage>,
@@ -125,13 +143,109 @@ impl TrackSignature {
     }
 }
 
+#[derive(Default)]
+struct LyricsStore {
+    generation: u64,
+    query: Option<LyricsQuery>,
+    available: HashMap<LyricsSource, LyricsResult>,
+    pinned_provider: Option<LyricsSource>,
+    preferred_provider: Option<LyricsSource>,
+    active_source: Option<LyricsSource>,
+    active_score: u8,
+}
+
+fn provider_order_key(src: LyricsSource) -> u8 {
+    match src {
+        LyricsSource::Custom => 0,
+        LyricsSource::SpicyLyrics => 1,
+        LyricsSource::Amll => 2,
+        LyricsSource::NetEase => 3,
+        LyricsSource::LrcLib => 4,
+        LyricsSource::Cache => 5,
+    }
+}
+
+fn snapshot_providers(available: &HashMap<LyricsSource, LyricsResult>) -> Vec<(LyricsSource, LyricsKind)> {
+    let mut list: Vec<(LyricsSource, LyricsKind)> = available
+        .iter()
+        .map(|(&src, res)| (src, res.document.kind))
+        .collect();
+    list.sort_by_key(|(src, _)| provider_order_key(*src));
+    list
+}
+
+fn best_available(available: &HashMap<LyricsSource, LyricsResult>) -> Option<LyricsResult> {
+    available
+        .values()
+        .max_by(|a, b| {
+            a.quality_score()
+                .cmp(&b.quality_score())
+                .then_with(|| provider_order_key(b.source).cmp(&provider_order_key(a.source)))
+        })
+        .cloned()
+}
+
+fn insert_candidate(available: &mut HashMap<LyricsSource, LyricsResult>, res: LyricsResult) {
+    let should_insert = available
+        .get(&res.source)
+        .is_none_or(|existing| res.quality_score() >= existing.quality_score());
+    if should_insert {
+        available.insert(res.source, res);
+    }
+}
+
+pub(crate) fn count_cache_json_files(cache_dir: Option<&Path>) -> usize {
+    let Some(dir) = cache_dir else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            let path = entry.path();
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        })
+        .count()
+}
+
+pub(crate) fn clear_cache_json_files(cache_dir: Option<&Path>) -> usize {
+    let Some(dir) = cache_dir else {
+        return 0;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+        {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    count_cache_json_files(Some(dir))
+}
+
 pub struct BackendHandle {
     pub cmd_tx: tokio_mpsc::UnboundedSender<BackendCommand>,
     pub event_rx: std_mpsc::Receiver<BackendEvent>,
     pub live_level: Arc<AtomicU32>,
 }
 
-pub fn spawn_backend() -> BackendHandle {
+pub fn spawn_backend(
+    initial_source: CaptureSource,
+    initial_auto_sync: bool,
+    initial_preferred_provider: Option<LyricsSource>,
+) -> BackendHandle {
     let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
     let (event_tx, event_rx) = std_mpsc::channel();
     let live_level = Arc::new(AtomicU32::new(0.0f32.to_bits()));
@@ -153,7 +267,14 @@ pub fn spawn_backend() -> BackendHandle {
                 }
             };
 
-            rt.block_on(worker_loop(cmd_rx, event_tx, live_level_worker));
+            rt.block_on(worker_loop(
+                cmd_rx,
+                event_tx,
+                live_level_worker,
+                initial_source,
+                initial_auto_sync,
+                initial_preferred_provider,
+            ));
         })
         .expect("failed to spawn luckymatch-worker thread");
 
@@ -164,29 +285,11 @@ pub fn spawn_backend() -> BackendHandle {
     }
 }
 
-fn load_desktop_config() -> LuckyMatchConfig {
-    let cwd_cfg = PathBuf::from("config.json");
-    let exe_cfg = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|dir| dir.join("config.json")))
-        .filter(|p| p.exists());
-    let appdata_dir = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"));
-    let appdata_cfg = appdata_dir
-        .as_ref()
-        .map(|d| d.join("config.json"))
-        .filter(|p| p.exists());
-
-    let config_path = if cwd_cfg.exists() {
-        Some(cwd_cfg)
-    } else {
-        exe_cfg.or(appdata_cfg)
-    };
-
+fn fill_default_desktop_dirs(cfg: &mut LuckyMatchConfig) {
     let local_data_dir = std::env::var_os("LOCALAPPDATA")
         .map(|d| PathBuf::from(d).join("LuckyMatch"))
         .filter(|_| !PathBuf::from("Cargo.toml").exists());
 
-    let mut cfg = LuckyMatchConfig::load(config_path.as_deref());
     if cfg.cache_dir.is_none() {
         cfg.cache_dir = Some(match &local_data_dir {
             Some(base) => base.join("cache").join("lyrics"),
@@ -199,11 +302,38 @@ fn load_desktop_config() -> LuckyMatchConfig {
             None => PathBuf::from("lyrics_custom"),
         });
     }
+}
+
+fn load_desktop_config() -> LuckyMatchConfig {
+    let is_dev = PathBuf::from("Cargo.toml").exists();
+    let cwd_cfg = PathBuf::from("config.json");
+    let exe_cfg = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|dir| dir.join("config.json")))
+        .filter(|p| p.exists());
+    let appdata_dir = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"));
+    let appdata_cfg = appdata_dir
+        .as_ref()
+        .map(|d| d.join("config.json"))
+        .filter(|p| p.exists());
+
+    let config_path = if is_dev && cwd_cfg.exists() {
+        Some(cwd_cfg)
+    } else if appdata_cfg.is_some() {
+        appdata_cfg
+    } else if cwd_cfg.exists() {
+        Some(cwd_cfg)
+    } else {
+        exe_cfg
+    };
+
+    let mut cfg = LuckyMatchConfig::load(config_path.as_deref());
+    fill_default_desktop_dirs(&mut cfg);
     cfg
 }
 
 struct WorkerState<'a> {
-    engine: &'a LuckyMatchEngine,
+    engine: LuckyMatchEngine,
     cmd_rx: &'a mut tokio_mpsc::UnboundedReceiver<BackendCommand>,
     event_tx: &'a std_mpsc::Sender<BackendEvent>,
     live_level: &'a Arc<AtomicU32>,
@@ -215,13 +345,221 @@ struct WorkerState<'a> {
     next_song_duration_sec: Option<f64>,
     next_song_silence_retry: bool,
     current_sig: Option<TrackSignature>,
+    lyrics_store: Arc<Mutex<LyricsStore>>,
     lyrics_task: Option<tokio::task::JoinHandle<()>>,
+    provider_fetch_task: Option<tokio::task::JoinHandle<()>>,
     cover_task: Option<tokio::task::JoinHandle<()>>,
     update_task: Option<tokio::task::JoinHandle<()>>,
     next_auto_at: Option<Instant>,
 }
 
 impl<'a> WorkerState<'a> {
+    fn emit_cache_status(&self) {
+        let cfg = self.engine.config();
+        let count = count_cache_json_files(cfg.cache_dir.as_deref());
+        let _ = self.event_tx.send(BackendEvent::CacheStatus {
+            count,
+            cache_dir: cfg.cache_dir.clone(),
+            custom_dir: cfg.custom_lyrics_dir.clone(),
+        });
+    }
+
+    fn clear_lyrics_cache(&self) {
+        let cfg = self.engine.config();
+        let remaining = clear_cache_json_files(cfg.cache_dir.as_deref());
+        let _ = self.event_tx.send(BackendEvent::CacheStatus {
+            count: remaining,
+            cache_dir: cfg.cache_dir.clone(),
+            custom_dir: cfg.custom_lyrics_dir.clone(),
+        });
+    }
+
+    fn reload_config(&mut self, mut incoming: LuckyMatchConfig) {
+        // Persist credentials (and any explicitly supplied paths) to writable config.json.
+        let save_cfg = LuckyMatchConfig {
+            spotify_client_id: incoming.spotify_client_id.clone(),
+            spotify_client_secret: incoming.spotify_client_secret.clone(),
+            spicy_lyrics_api_key: incoming.spicy_lyrics_api_key.clone(),
+            cache_dir: None,
+            custom_lyrics_dir: None,
+        };
+        if let Err(err) = save_desktop_credentials(&save_cfg) {
+            let _ = self.event_tx.send(BackendEvent::ConfigSaveError(err.clone()));
+            let _ = self
+                .event_tx
+                .send(BackendEvent::StatusChanged(BackendStatus::Error(err)));
+            return;
+        }
+
+        if incoming.cache_dir.is_none() {
+            incoming.cache_dir = self.engine.config().cache_dir.clone();
+        }
+        if incoming.custom_lyrics_dir.is_none() {
+            incoming.custom_lyrics_dir = self.engine.config().custom_lyrics_dir.clone();
+        }
+        fill_default_desktop_dirs(&mut incoming);
+
+        match LuckyMatchEngine::new(incoming) {
+            Ok(new_engine) => {
+                self.engine = new_engine;
+                let _ = self
+                    .event_tx
+                    .send(BackendEvent::ConfigLoaded(self.engine.config().clone()));
+                self.emit_cache_status();
+            }
+            Err(err) => {
+                let msg = format!("Failed to reload engine config: {err}");
+                let _ = self.event_tx.send(BackendEvent::ConfigSaveError(msg.clone()));
+                let _ = self
+                    .event_tx
+                    .send(BackendEvent::StatusChanged(BackendStatus::Error(msg)));
+            }
+        }
+    }
+
+    fn set_preferred_provider(&mut self, pref: Option<LyricsSource>) {
+        let normalized = pref.filter(|&s| s != LyricsSource::Cache);
+        if let Ok(mut store) = self.lyrics_store.lock() {
+            store.preferred_provider = normalized;
+        }
+    }
+
+    fn select_lyrics_provider(&mut self, choice: Option<LyricsSource>) {
+        if let Some(h) = self.provider_fetch_task.take() {
+            h.abort();
+        }
+
+        let (gen, query_opt, immediate_result, need_fetch) = {
+            let Ok(mut store) = self.lyrics_store.lock() else {
+                return;
+            };
+            store.pinned_provider = choice;
+            match choice {
+                None => {
+                    let best = best_available(&store.available);
+                    if let Some(ref res) = best {
+                        store.active_source = Some(res.source);
+                        store.active_score = res.quality_score();
+                    }
+                    (store.generation, None, best, None)
+                }
+                Some(src) => {
+                    if let Some(existing) = store.available.get(&src).cloned() {
+                        store.active_source = Some(src);
+                        store.active_score = existing.quality_score();
+                        (store.generation, None, Some(existing), None)
+                    } else {
+                        (store.generation, store.query.clone(), None, Some(src))
+                    }
+                }
+            }
+        };
+
+        if let Some(res) = immediate_result {
+            let _ = self.event_tx.send(BackendEvent::LyricsUpdated {
+                result: res,
+                force_replace: true,
+            });
+            return;
+        }
+
+        let Some(src) = need_fetch else {
+            return;
+        };
+        let Some(query) = query_opt else {
+            let _ = self
+                .event_tx
+                .send(BackendEvent::LyricsProviderUnavailable(src));
+            return;
+        };
+
+        let engine = self.engine.clone();
+        let store_arc = self.lyrics_store.clone();
+        let tx = self.event_tx.clone();
+        self.provider_fetch_task = Some(tokio::spawn(async move {
+            match engine.fetch_lyrics_for_provider(&query, src).await {
+                Some(res) => {
+                    let mut should_emit_lyrics = false;
+                    let providers_snapshot = {
+                        let Ok(mut store) = store_arc.lock() else {
+                            return;
+                        };
+                        if store.generation != gen {
+                            return;
+                        }
+                        insert_candidate(&mut store.available, res.clone());
+                        if store.pinned_provider == Some(src) {
+                            store.active_source = Some(res.source);
+                            store.active_score = res.quality_score();
+                            should_emit_lyrics = true;
+                        }
+                        snapshot_providers(&store.available)
+                    };
+                    let _ = tx.send(BackendEvent::LyricsProvidersUpdated(providers_snapshot));
+                    if should_emit_lyrics {
+                        let _ = tx.send(BackendEvent::LyricsUpdated {
+                            result: res,
+                            force_replace: true,
+                        });
+                    }
+                }
+                None => {
+                    let should_notify = {
+                        let Ok(mut store) = store_arc.lock() else {
+                            return;
+                        };
+                        if store.generation != gen {
+                            return;
+                        }
+                        if store.pinned_provider == Some(src) {
+                            store.pinned_provider = None;
+                        }
+                        true
+                    };
+                    if should_notify {
+                        let _ = tx.send(BackendEvent::LyricsProviderUnavailable(src));
+                    }
+                }
+            }
+        }));
+    }
+
+    /// Handle commands that do not interrupt or alter active audio capture flows.
+    /// Returns `Some(cmd)` if the caller still needs to handle `cmd`.
+    fn handle_non_capture_command(&mut self, cmd: BackendCommand) -> Option<BackendCommand> {
+        match cmd {
+            BackendCommand::DeferMidSongReverify => {
+                self.defer_mid_song_reverify();
+                None
+            }
+            BackendCommand::SelectLyricsProvider(choice) => {
+                self.select_lyrics_provider(choice);
+                None
+            }
+            BackendCommand::SetPreferredProvider(pref) => {
+                self.set_preferred_provider(pref);
+                None
+            }
+            BackendCommand::ReloadConfig(cfg) => {
+                self.reload_config(cfg);
+                None
+            }
+            BackendCommand::ClearLyricsCache => {
+                self.clear_lyrics_cache();
+                None
+            }
+            BackendCommand::CheckForUpdates { manual } => {
+                self.start_update_check(manual);
+                None
+            }
+            BackendCommand::InstallUpdate(rel) => {
+                self.start_update_install(rel);
+                None
+            }
+            other => Some(other),
+        }
+    }
+
     fn start_update_check(&mut self, manual: bool) {
         if let Some(h) = self.update_task.take() {
             h.abort();
@@ -347,6 +685,7 @@ impl<'a> WorkerState<'a> {
             }
         }));
     }
+
     fn schedule_retry_if_active(&mut self, secs: u64) {
         self.next_auto_at = if self.auto_sync && self.current_sig.is_some() && !self.playback_paused
         {
@@ -404,14 +743,7 @@ impl<'a> WorkerState<'a> {
         let album_art = track.recognition.album_art.clone();
         let duration_ms = track.spotify.as_ref().map(|s| s.duration_ms);
         let pos_now = track.clock.position_now();
-        let query = LyricsQuery {
-            title: track.recognition.title.clone(),
-            artist: track.recognition.artist.clone(),
-            spotify_track_id: track.recognition.spotify_track_id.clone(),
-            alternate_spotify_ids: track.alternate_spotify_ids(),
-            isrc: track.recognition.isrc.clone(),
-            duration_ms,
-        };
+        let query = track.to_lyrics_query();
 
         let _ = self.event_tx.send(BackendEvent::TrackMatched {
             track,
@@ -427,12 +759,86 @@ impl<'a> WorkerState<'a> {
             if let Some(h) = self.lyrics_task.take() {
                 h.abort();
             }
-            let mut rx = self.engine.fetch_lyrics_streaming(query);
+            if let Some(h) = self.provider_fetch_task.take() {
+                h.abort();
+            }
+
+            let (gen, preferred) = {
+                let mut store = self.lyrics_store.lock().unwrap();
+                store.generation = store.generation.wrapping_add(1);
+                store.query = Some(query.clone());
+                store.available.clear();
+                store.pinned_provider = None;
+                store.active_source = None;
+                store.active_score = 0;
+                (store.generation, store.preferred_provider)
+            };
+
+            let _ = self
+                .event_tx
+                .send(BackendEvent::LyricsProvidersUpdated(Vec::new()));
+
+            let mut rx = self.engine.fetch_lyrics_streaming_all(query.clone());
+            let engine_for_pref = self.engine.clone();
+            let store_arc = self.lyrics_store.clone();
             let tx_l = self.event_tx.clone();
+            let cache_dir_for_count = self.engine.config().cache_dir.clone();
+            let custom_dir_for_count = self.engine.config().custom_lyrics_dir.clone();
+
             self.lyrics_task = Some(tokio::spawn(async move {
-                while let Some(res) = rx.recv().await {
-                    let _ = tx_l.send(BackendEvent::LyricsUpdated(res));
+                let mut pref_handle = preferred.map(|pref_src| {
+                    let eng = engine_for_pref.clone();
+                    let q = query.clone();
+                    tokio::spawn(async move {
+                        let res = eng.fetch_lyrics_for_provider(&q, pref_src).await;
+                        (pref_src, res)
+                    })
+                });
+
+                let mut stream_closed = false;
+                loop {
+                    if stream_closed && pref_handle.is_none() {
+                        break;
+                    }
+
+                    if let Some(ref mut ph) = pref_handle {
+                        if !stream_closed {
+                            tokio::select! {
+                                pref_res = ph => {
+                                    pref_handle = None;
+                                    if let Ok((_pref_src, Some(res))) = pref_res {
+                                        process_incoming_lyrics(&store_arc, &tx_l, gen, res, true);
+                                    }
+                                }
+                                maybe_res = rx.recv() => {
+                                    match maybe_res {
+                                        Some(res) => process_incoming_lyrics(&store_arc, &tx_l, gen, res, false),
+                                        None => stream_closed = true,
+                                    }
+                                }
+                            }
+                        } else {
+                            let pref_res = ph.await;
+                            pref_handle = None;
+                            if let Ok((_pref_src, Some(res))) = pref_res {
+                                process_incoming_lyrics(&store_arc, &tx_l, gen, res, true);
+                            }
+                        }
+                    } else if !stream_closed {
+                        match rx.recv().await {
+                            Some(res) => process_incoming_lyrics(&store_arc, &tx_l, gen, res, false),
+                            None => stream_closed = true,
+                        }
+                    }
                 }
+
+                // Refresh cache file count after waterfall completes (in case new cache files were written).
+                let count = count_cache_json_files(cache_dir_for_count.as_deref());
+                let _ = tx_l.send(BackendEvent::CacheStatus {
+                    count,
+                    cache_dir: cache_dir_for_count,
+                    custom_dir: custom_dir_for_count,
+                });
             }));
 
             if let Some(h) = self.cover_task.take() {
@@ -465,6 +871,65 @@ impl<'a> WorkerState<'a> {
         } else {
             None
         };
+    }
+}
+
+fn process_incoming_lyrics(
+    store_arc: &Arc<Mutex<LyricsStore>>,
+    tx: &std_mpsc::Sender<BackendEvent>,
+    gen: u64,
+    res: LyricsResult,
+    is_preferred_direct: bool,
+) {
+    let (providers_snapshot, emit_action) = {
+        let Ok(mut store) = store_arc.lock() else {
+            return;
+        };
+        if store.generation != gen {
+            return;
+        }
+
+        insert_candidate(&mut store.available, res.clone());
+        let snapshot = snapshot_providers(&store.available);
+
+        let action = if let Some(pin) = store.pinned_provider {
+            if res.source == pin {
+                store.active_source = Some(pin);
+                store.active_score = res.quality_score();
+                Some((res, true))
+            } else {
+                None
+            }
+        } else if let Some(pref) = store.preferred_provider {
+            if res.source == pref || is_preferred_direct {
+                store.active_source = Some(res.source);
+                store.active_score = res.quality_score();
+                Some((res, true))
+            } else if store.active_source != Some(pref) && res.quality_score() > store.active_score
+            {
+                store.active_source = Some(res.source);
+                store.active_score = res.quality_score();
+                Some((res, false))
+            } else {
+                None
+            }
+        } else if res.quality_score() > store.active_score {
+            store.active_source = Some(res.source);
+            store.active_score = res.quality_score();
+            Some((res, false))
+        } else {
+            None
+        };
+
+        (snapshot, action)
+    };
+
+    let _ = tx.send(BackendEvent::LyricsProvidersUpdated(providers_snapshot));
+    if let Some((result, force_replace)) = emit_action {
+        let _ = tx.send(BackendEvent::LyricsUpdated {
+            result,
+            force_replace,
+        });
     }
 }
 
@@ -551,47 +1016,53 @@ async fn run_progressive_identify(state: &mut WorkerState<'_>) -> ProgressiveOut
                             .event_tx
                             .send(BackendEvent::StatusChanged(BackendStatus::Identifying));
 
-                        let recog_fut = state.engine.recognize_pcm_i16(
-                            &clip.samples_16khz_mono,
-                            luckymatch_core::audio::TARGET_SAMPLE_RATE,
-                            1,
-                            clip.capture_start,
-                        );
+                        let engine_clone = state.engine.clone();
+                        let samples = clip.samples_16khz_mono;
+                        let capture_start = clip.capture_start;
+                        let recog_fut = async move {
+                            engine_clone
+                                .recognize_pcm_i16(
+                                    &samples,
+                                    luckymatch_core::audio::TARGET_SAMPLE_RATE,
+                                    1,
+                                    capture_start,
+                                )
+                                .await
+                        };
                         tokio::pin!(recog_fut);
 
                         let recog_res = loop {
                             tokio::select! {
                                 res = &mut recog_fut => break Some(res),
                                 cmd = state.cmd_rx.recv() => {
+                                    let Some(cmd) = cmd else {
+                                        stream.stop();
+                                        return ProgressiveOutcome::Shutdown;
+                                    };
+                                    let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                                        continue;
+                                    };
                                     match cmd {
-                                        Some(BackendCommand::CancelIdentify) => {
+                                        BackendCommand::CancelIdentify => {
                                             stream.stop();
                                             return ProgressiveOutcome::Cancelled;
                                         }
-                                        Some(BackendCommand::SetSource(s)) => {
+                                        BackendCommand::SetSource(s) => {
                                             state.source = s;
                                             stream.stop();
                                             continue 'source_restart;
                                         }
-                                        Some(BackendCommand::SetAutoSync(e)) => state.set_auto_sync(e),
-                                        Some(BackendCommand::SetPlaybackPaused(p)) => {
+                                        BackendCommand::SetAutoSync(e) => state.set_auto_sync(e),
+                                        BackendCommand::SetPlaybackPaused(p) => {
                                             state.set_playback_paused(p);
                                         }
-                                        Some(BackendCommand::DeferMidSongReverify) => {
-                                            state.defer_mid_song_reverify();
-                                        }
-                                        Some(BackendCommand::CheckForUpdates { manual }) => {
-                                            state.start_update_check(manual);
-                                        }
-                                        Some(BackendCommand::InstallUpdate(rel)) => {
-                                            state.start_update_install(rel);
-                                        }
-                                        Some(BackendCommand::IdentifyNow)
-                                        | Some(BackendCommand::IdentifyNextSong { .. }) => {}
-                                        Some(BackendCommand::Shutdown) | None => {
+                                        BackendCommand::IdentifyNow
+                                        | BackendCommand::IdentifyNextSong { .. } => {}
+                                        BackendCommand::Shutdown => {
                                             stream.stop();
                                             return ProgressiveOutcome::Shutdown;
                                         }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -625,35 +1096,34 @@ async fn run_progressive_identify(state: &mut WorkerState<'_>) -> ProgressiveOut
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 cmd = state.cmd_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        stream.stop();
+                        return ProgressiveOutcome::Shutdown;
+                    };
+                    let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                        continue;
+                    };
                     match cmd {
-                        Some(BackendCommand::CancelIdentify) => {
+                        BackendCommand::CancelIdentify => {
                             stream.stop();
                             return ProgressiveOutcome::Cancelled;
                         }
-                        Some(BackendCommand::SetSource(s)) => {
+                        BackendCommand::SetSource(s) => {
                             state.source = s;
                             stream.stop();
                             continue 'source_restart;
                         }
-                        Some(BackendCommand::SetAutoSync(e)) => state.set_auto_sync(e),
-                        Some(BackendCommand::SetPlaybackPaused(p)) => {
+                        BackendCommand::SetAutoSync(e) => state.set_auto_sync(e),
+                        BackendCommand::SetPlaybackPaused(p) => {
                             state.set_playback_paused(p);
                         }
-                        Some(BackendCommand::DeferMidSongReverify) => {
-                            state.defer_mid_song_reverify();
-                        }
-                        Some(BackendCommand::CheckForUpdates { manual }) => {
-                            state.start_update_check(manual);
-                        }
-                        Some(BackendCommand::InstallUpdate(rel)) => {
-                            state.start_update_install(rel);
-                        }
-                        Some(BackendCommand::IdentifyNow)
-                        | Some(BackendCommand::IdentifyNextSong { .. }) => {}
-                        Some(BackendCommand::Shutdown) | None => {
+                        BackendCommand::IdentifyNow
+                        | BackendCommand::IdentifyNextSong { .. } => {}
+                        BackendCommand::Shutdown => {
                             stream.stop();
                             return ProgressiveOutcome::Shutdown;
                         }
+                        _ => {}
                     }
                 }
             }
@@ -742,60 +1212,68 @@ async fn run_next_song_identify(
                             .event_tx
                             .send(BackendEvent::StatusChanged(BackendStatus::Identifying));
 
-                        let recog_fut = state.engine.recognize_pcm_i16(
-                            &clip.samples_16khz_mono,
-                            luckymatch_core::audio::TARGET_SAMPLE_RATE,
-                            1,
-                            clip.capture_start,
-                        );
+                        let engine_clone = state.engine.clone();
+                        let samples = clip.samples_16khz_mono;
+                        let capture_start = clip.capture_start;
+                        let recog_fut = async move {
+                            engine_clone
+                                .recognize_pcm_i16(
+                                    &samples,
+                                    luckymatch_core::audio::TARGET_SAMPLE_RATE,
+                                    1,
+                                    capture_start,
+                                )
+                                .await
+                        };
                         tokio::pin!(recog_fut);
 
                         let recog_res = loop {
                             tokio::select! {
                                 res = &mut recog_fut => break Some(res),
                                 cmd = state.cmd_rx.recv() => {
+                                    let Some(cmd) = cmd else {
+                                        stream.stop();
+                                        return NextSongOutcome::Shutdown;
+                                    };
+                                    let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                                        continue;
+                                    };
                                     match cmd {
-                                        Some(BackendCommand::CancelIdentify) => {
+                                        BackendCommand::CancelIdentify => {
                                             stream.stop();
                                             return NextSongOutcome::Cancelled;
                                         }
-                                        Some(BackendCommand::SetAutoSync(false)) => {
+                                        BackendCommand::SetAutoSync(false) => {
                                             state.set_auto_sync(false);
                                             stream.stop();
                                             return NextSongOutcome::Cancelled;
                                         }
-                                        Some(BackendCommand::SetPlaybackPaused(true)) => {
+                                        BackendCommand::SetPlaybackPaused(true) => {
                                             state.set_playback_paused(true);
                                             stream.stop();
                                             return NextSongOutcome::Cancelled;
                                         }
-                                        Some(BackendCommand::IdentifyNow) => {
+                                        BackendCommand::IdentifyNow => {
                                             stream.stop();
                                             return NextSongOutcome::PromoteToManual;
                                         }
-                                        Some(BackendCommand::SetSource(s)) => {
+                                        BackendCommand::SetSource(s) => {
                                             state.source = s;
                                             stream.stop();
                                             continue 'source_restart;
                                         }
-                                        Some(BackendCommand::SetAutoSync(true)) => {
+                                        BackendCommand::SetAutoSync(true) => {
                                             state.auto_sync = true;
                                         }
-                                        Some(BackendCommand::SetPlaybackPaused(false)) => {
+                                        BackendCommand::SetPlaybackPaused(false) => {
                                             state.playback_paused = false;
                                         }
-                                        Some(BackendCommand::IdentifyNextSong { .. })
-                                        | Some(BackendCommand::DeferMidSongReverify) => {}
-                                        Some(BackendCommand::CheckForUpdates { manual }) => {
-                                            state.start_update_check(manual);
-                                        }
-                                        Some(BackendCommand::InstallUpdate(rel)) => {
-                                            state.start_update_install(rel);
-                                        }
-                                        Some(BackendCommand::Shutdown) | None => {
+                                        BackendCommand::IdentifyNextSong { .. } => {}
+                                        BackendCommand::Shutdown => {
                                             stream.stop();
                                             return NextSongOutcome::Shutdown;
                                         }
+                                        _ => {}
                                     }
                                 }
                             }
@@ -858,48 +1336,49 @@ async fn run_next_song_identify(
             tokio::select! {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
                 cmd = state.cmd_rx.recv() => {
+                    let Some(cmd) = cmd else {
+                        stream.stop();
+                        return NextSongOutcome::Shutdown;
+                    };
+                    let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                        continue;
+                    };
                     match cmd {
-                        Some(BackendCommand::CancelIdentify) => {
+                        BackendCommand::CancelIdentify => {
                             stream.stop();
                             return NextSongOutcome::Cancelled;
                         }
-                        Some(BackendCommand::SetAutoSync(false)) => {
+                        BackendCommand::SetAutoSync(false) => {
                             state.set_auto_sync(false);
                             stream.stop();
                             return NextSongOutcome::Cancelled;
                         }
-                        Some(BackendCommand::SetPlaybackPaused(true)) => {
+                        BackendCommand::SetPlaybackPaused(true) => {
                             state.set_playback_paused(true);
                             stream.stop();
                             return NextSongOutcome::Cancelled;
                         }
-                        Some(BackendCommand::IdentifyNow) => {
+                        BackendCommand::IdentifyNow => {
                             stream.stop();
                             return NextSongOutcome::PromoteToManual;
                         }
-                        Some(BackendCommand::SetSource(s)) => {
+                        BackendCommand::SetSource(s) => {
                             state.source = s;
                             stream.stop();
                             continue 'source_restart;
                         }
-                        Some(BackendCommand::SetAutoSync(true)) => {
+                        BackendCommand::SetAutoSync(true) => {
                             state.auto_sync = true;
                         }
-                        Some(BackendCommand::SetPlaybackPaused(false)) => {
+                        BackendCommand::SetPlaybackPaused(false) => {
                             state.playback_paused = false;
                         }
-                        Some(BackendCommand::IdentifyNextSong { .. })
-                        | Some(BackendCommand::DeferMidSongReverify) => {}
-                        Some(BackendCommand::CheckForUpdates { manual }) => {
-                            state.start_update_check(manual);
-                        }
-                        Some(BackendCommand::InstallUpdate(rel)) => {
-                            state.start_update_install(rel);
-                        }
-                        Some(BackendCommand::Shutdown) | None => {
+                        BackendCommand::IdentifyNextSong { .. } => {}
+                        BackendCommand::Shutdown => {
                             stream.stop();
                             return NextSongOutcome::Shutdown;
                         }
+                        _ => {}
                     }
                 }
             }
@@ -942,54 +1421,54 @@ async fn run_auto_sync_identify(state: &mut WorkerState<'_>) -> AutoSyncOutcome 
         tokio::select! {
             res = &mut capture_handle => break res,
             cmd = state.cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    cancel.store(true, Ordering::Relaxed);
+                    let _ = capture_handle.await;
+                    return AutoSyncOutcome::Shutdown;
+                };
+                let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                    continue;
+                };
                 match cmd {
-                    Some(BackendCommand::CancelIdentify) => {
+                    BackendCommand::CancelIdentify => {
                         cancelled = true;
                         cancel.store(true, Ordering::Relaxed);
                     }
-                    Some(BackendCommand::IdentifyNow) => {
+                    BackendCommand::IdentifyNow => {
                         promote_manual = true;
                         cancel.store(true, Ordering::Relaxed);
                     }
-                    Some(BackendCommand::IdentifyNextSong { prev_pos_sec, duration_sec }) => {
+                    BackendCommand::IdentifyNextSong { prev_pos_sec, duration_sec } => {
                         if state.auto_sync && !state.playback_paused {
                             promote_next_song = Some((prev_pos_sec, duration_sec));
                             cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    Some(BackendCommand::SetSource(s)) => {
+                    BackendCommand::SetSource(s) => {
                         state.source = s;
                         cancelled = true;
                         cancel.store(true, Ordering::Relaxed);
                     }
-                    Some(BackendCommand::SetAutoSync(enabled)) => {
+                    BackendCommand::SetAutoSync(enabled) => {
                         state.set_auto_sync(enabled);
                         if !enabled {
                             cancelled = true;
                             cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    Some(BackendCommand::SetPlaybackPaused(paused)) => {
+                    BackendCommand::SetPlaybackPaused(paused) => {
                         state.set_playback_paused(paused);
                         if paused {
                             cancelled = true;
                             cancel.store(true, Ordering::Relaxed);
                         }
                     }
-                    Some(BackendCommand::DeferMidSongReverify) => {
-                        state.defer_mid_song_reverify();
-                    }
-                    Some(BackendCommand::CheckForUpdates { manual }) => {
-                        state.start_update_check(manual);
-                    }
-                    Some(BackendCommand::InstallUpdate(rel)) => {
-                        state.start_update_install(rel);
-                    }
-                    Some(BackendCommand::Shutdown) | None => {
+                    BackendCommand::Shutdown => {
                         cancel.store(true, Ordering::Relaxed);
                         let _ = capture_handle.await;
                         return AutoSyncOutcome::Shutdown;
                     }
+                    _ => {}
                 }
             }
         }
@@ -1048,27 +1527,40 @@ async fn run_auto_sync_identify(state: &mut WorkerState<'_>) -> AutoSyncOutcome 
         .event_tx
         .send(BackendEvent::StatusChanged(BackendStatus::Identifying));
 
-    let recog_fut = state.engine.recognize_pcm_i16(
-        &clip.samples_16khz_mono,
-        luckymatch_core::audio::TARGET_SAMPLE_RATE,
-        1,
-        clip.capture_start,
-    );
+    let engine_clone = state.engine.clone();
+    let samples = clip.samples_16khz_mono;
+    let capture_start = clip.capture_start;
+    let recog_fut = async move {
+        engine_clone
+            .recognize_pcm_i16(
+                &samples,
+                luckymatch_core::audio::TARGET_SAMPLE_RATE,
+                1,
+                capture_start,
+            )
+            .await
+    };
     tokio::pin!(recog_fut);
 
     let recog_res = loop {
         tokio::select! {
             res = &mut recog_fut => break res,
             cmd = state.cmd_rx.recv() => {
+                let Some(cmd) = cmd else {
+                    return AutoSyncOutcome::Shutdown;
+                };
+                let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                    continue;
+                };
                 match cmd {
-                    Some(BackendCommand::CancelIdentify) => {
+                    BackendCommand::CancelIdentify => {
                         let _ = state
                             .event_tx
                             .send(BackendEvent::StatusChanged(BackendStatus::Idle));
                         return AutoSyncOutcome::Cancelled;
                     }
-                    Some(BackendCommand::IdentifyNow) => return AutoSyncOutcome::PromoteToManual,
-                    Some(BackendCommand::IdentifyNextSong { prev_pos_sec, duration_sec }) => {
+                    BackendCommand::IdentifyNow => return AutoSyncOutcome::PromoteToManual,
+                    BackendCommand::IdentifyNextSong { prev_pos_sec, duration_sec } => {
                         if state.auto_sync && !state.playback_paused {
                             return AutoSyncOutcome::PromoteToNextSong {
                                 prev_pos_sec,
@@ -1076,8 +1568,8 @@ async fn run_auto_sync_identify(state: &mut WorkerState<'_>) -> AutoSyncOutcome 
                             };
                         }
                     }
-                    Some(BackendCommand::SetSource(s)) => state.source = s,
-                    Some(BackendCommand::SetAutoSync(e)) => {
+                    BackendCommand::SetSource(s) => state.source = s,
+                    BackendCommand::SetAutoSync(e) => {
                         state.set_auto_sync(e);
                         if !e {
                             let _ = state
@@ -1086,7 +1578,7 @@ async fn run_auto_sync_identify(state: &mut WorkerState<'_>) -> AutoSyncOutcome 
                             return AutoSyncOutcome::Cancelled;
                         }
                     }
-                    Some(BackendCommand::SetPlaybackPaused(p)) => {
+                    BackendCommand::SetPlaybackPaused(p) => {
                         state.set_playback_paused(p);
                         if p {
                             let _ = state
@@ -1095,16 +1587,8 @@ async fn run_auto_sync_identify(state: &mut WorkerState<'_>) -> AutoSyncOutcome 
                             return AutoSyncOutcome::Cancelled;
                         }
                     }
-                    Some(BackendCommand::DeferMidSongReverify) => {
-                        state.defer_mid_song_reverify();
-                    }
-                    Some(BackendCommand::CheckForUpdates { manual }) => {
-                        state.start_update_check(manual);
-                    }
-                    Some(BackendCommand::InstallUpdate(rel)) => {
-                        state.start_update_install(rel);
-                    }
-                    Some(BackendCommand::Shutdown) | None => return AutoSyncOutcome::Shutdown,
+                    BackendCommand::Shutdown => return AutoSyncOutcome::Shutdown,
+                    _ => {}
                 }
             }
         }
@@ -1146,6 +1630,9 @@ async fn worker_loop(
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<BackendCommand>,
     event_tx: std_mpsc::Sender<BackendEvent>,
     live_level: Arc<AtomicU32>,
+    initial_source: CaptureSource,
+    initial_auto_sync: bool,
+    initial_preferred_provider: Option<LyricsSource>,
 ) {
     let cfg = load_desktop_config();
     let engine = match LuckyMatchEngine::new(cfg) {
@@ -1158,26 +1645,37 @@ async fn worker_loop(
         }
     };
 
+    let lyrics_store = Arc::new(Mutex::new(LyricsStore {
+        preferred_provider: initial_preferred_provider.filter(|&s| s != LyricsSource::Cache),
+        ..Default::default()
+    }));
+
     let mut state = WorkerState {
-        engine: &engine,
+        engine,
         cmd_rx: &mut cmd_rx,
         event_tx: &event_tx,
         live_level: &live_level,
-        source: CaptureSource::Loopback,
-        auto_sync: true,
+        source: initial_source,
+        auto_sync: initial_auto_sync,
         playback_paused: false,
         awaiting_next_song: false,
         next_song_prev_pos_sec: 0.0,
         next_song_duration_sec: None,
         next_song_silence_retry: false,
         current_sig: None,
+        lyrics_store,
         lyrics_task: None,
+        provider_fetch_task: None,
         cover_task: None,
         update_task: None,
         // Wait for the user's first tap/R on launch; auto-sync starts once a track has been matched.
         next_auto_at: None,
     };
 
+    let _ = state
+        .event_tx
+        .send(BackendEvent::ConfigLoaded(state.engine.config().clone()));
+    state.emit_cache_status();
     state.start_update_check(false);
 
     loop {
@@ -1191,13 +1689,17 @@ async fn worker_loop(
         let mut mode: Option<IdentifyMode> = None;
         tokio::select! {
             cmd = state.cmd_rx.recv() => {
+                let Some(cmd) = cmd else { break };
+                let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                    continue;
+                };
                 match cmd {
-                    Some(BackendCommand::IdentifyNow) => {
+                    BackendCommand::IdentifyNow => {
                         state.awaiting_next_song = false;
                         state.next_song_silence_retry = false;
                         mode = Some(IdentifyMode::Manual);
                     }
-                    Some(BackendCommand::IdentifyNextSong { prev_pos_sec, duration_sec }) => {
+                    BackendCommand::IdentifyNextSong { prev_pos_sec, duration_sec } => {
                         if state.auto_sync && !state.playback_paused {
                             state.awaiting_next_song = true;
                             state.next_song_prev_pos_sec = prev_pos_sec;
@@ -1210,22 +1712,16 @@ async fn worker_loop(
                             });
                         }
                     }
-                    Some(BackendCommand::CancelIdentify) => {
+                    BackendCommand::CancelIdentify => {
                         state.awaiting_next_song = false;
                         state.next_song_silence_retry = false;
                         let _ = state.event_tx.send(BackendEvent::StatusChanged(BackendStatus::Idle));
                     }
-                    Some(BackendCommand::SetSource(s)) => state.source = s,
-                    Some(BackendCommand::SetAutoSync(enabled)) => state.set_auto_sync(enabled),
-                    Some(BackendCommand::SetPlaybackPaused(paused)) => state.set_playback_paused(paused),
-                    Some(BackendCommand::DeferMidSongReverify) => state.defer_mid_song_reverify(),
-                    Some(BackendCommand::CheckForUpdates { manual }) => {
-                        state.start_update_check(manual);
-                    }
-                    Some(BackendCommand::InstallUpdate(rel)) => {
-                        state.start_update_install(rel);
-                    }
-                    Some(BackendCommand::Shutdown) | None => break,
+                    BackendCommand::SetSource(s) => state.source = s,
+                    BackendCommand::SetAutoSync(enabled) => state.set_auto_sync(enabled),
+                    BackendCommand::SetPlaybackPaused(paused) => state.set_playback_paused(paused),
+                    BackendCommand::Shutdown => break,
+                    _ => {}
                 }
             }
             _ = tokio::time::sleep(sleep_dur) => {
@@ -1256,6 +1752,9 @@ async fn worker_loop(
 
         // Drain queued commands before starting capture.
         while let Ok(cmd) = state.cmd_rx.try_recv() {
+            let Some(cmd) = state.handle_non_capture_command(cmd) else {
+                continue;
+            };
             match cmd {
                 BackendCommand::IdentifyNow => {
                     state.awaiting_next_song = false;
@@ -1302,10 +1801,8 @@ async fn worker_loop(
                         mode = None;
                     }
                 }
-                BackendCommand::DeferMidSongReverify => state.defer_mid_song_reverify(),
-                BackendCommand::CheckForUpdates { manual } => state.start_update_check(manual),
-                BackendCommand::InstallUpdate(rel) => state.start_update_install(rel),
                 BackendCommand::Shutdown => return,
+                _ => {}
             }
         }
 
@@ -1519,6 +2016,19 @@ fn open_url_in_browser(url: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use luckymatch_core::LyricsDocument;
+
+    fn dummy_result(source: LyricsSource, kind: LyricsKind) -> LyricsResult {
+        LyricsResult {
+            document: LyricsDocument {
+                kind,
+                lines: Vec::new(),
+                song_writers: Vec::new(),
+            },
+            source,
+            duration_ms: None,
+        }
+    }
 
     #[test]
     fn next_song_match_decision_handles_new_repeat_seek_and_outro() {
@@ -1545,6 +2055,90 @@ mod tests {
         assert_eq!(
             decide_next_song_match(true, 195.0, 201.5, None),
             NextSongMatchAction::KeepListeningOutro
+        );
+    }
+
+    #[test]
+    fn cache_count_and_clear_only_touch_json_files() {
+        let dir = std::env::temp_dir().join(format!("luckymatch_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("song1.json"), "{}").unwrap();
+        std::fs::write(dir.join("song2.JSON"), "{}").unwrap();
+        std::fs::write(dir.join("keep.txt"), "keep").unwrap();
+
+        assert_eq!(count_cache_json_files(Some(&dir)), 2);
+        let remaining = clear_cache_json_files(Some(&dir));
+        assert_eq!(remaining, 0);
+        assert!(dir.join("keep.txt").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn best_available_picks_highest_quality_and_respects_preferred_provider() {
+        let mut map = HashMap::new();
+        insert_candidate(&mut map, dummy_result(LyricsSource::NetEase, LyricsKind::Syllable));
+        insert_candidate(&mut map, dummy_result(LyricsSource::SpicyLyrics, LyricsKind::Line));
+        insert_candidate(&mut map, dummy_result(LyricsSource::LrcLib, LyricsKind::Line));
+
+        let best = best_available(&map).expect("best available");
+        assert_eq!(best.source, LyricsSource::NetEase);
+        assert_eq!(best.document.kind, LyricsKind::Syllable);
+
+        let snap = snapshot_providers(&map);
+        assert_eq!(
+            snap,
+            vec![
+                (LyricsSource::SpicyLyrics, LyricsKind::Line),
+                (LyricsSource::NetEase, LyricsKind::Syllable),
+                (LyricsSource::LrcLib, LyricsKind::Line),
+            ]
+        );
+    }
+
+    #[test]
+    fn process_incoming_lyrics_prefers_configured_provider_with_auto_fallback() {
+        let store = Arc::new(Mutex::new(LyricsStore {
+            generation: 1,
+            preferred_provider: Some(LyricsSource::SpicyLyrics),
+            ..Default::default()
+        }));
+        let (tx, rx) = std_mpsc::channel();
+
+        // NetEase Syllable arrives first -> applied as temporary fallback.
+        process_incoming_lyrics(
+            &store,
+            &tx,
+            1,
+            dummy_result(LyricsSource::NetEase, LyricsKind::Syllable),
+            false,
+        );
+        // Spicy Lyrics Line (lower score) arrives second -> force replaces because it is preferred!
+        process_incoming_lyrics(
+            &store,
+            &tx,
+            1,
+            dummy_result(LyricsSource::SpicyLyrics, LyricsKind::Line),
+            true,
+        );
+
+        let mut updated = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let BackendEvent::LyricsUpdated {
+                result,
+                force_replace,
+            } = ev
+            {
+                updated.push((result.source, force_replace));
+            }
+        }
+        assert_eq!(
+            updated,
+            vec![
+                (LyricsSource::NetEase, false),
+                (LyricsSource::SpicyLyrics, true),
+            ]
         );
     }
 }
