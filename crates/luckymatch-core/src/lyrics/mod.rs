@@ -9,4 +9,7 @@ pub mod yrc;
 pub use model::{
     LyricsDocument, LyricsKind, LyricsLine, LyricsResult, LyricsSource, Syllable, VocalTrack,
 };
-pub use waterfall::{fetch_lyrics, fetch_lyrics_streaming, LyricsQuery};
+pub use waterfall::{
+    fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_streaming, fetch_lyrics_streaming_all,
+    LyricsQuery,
+};

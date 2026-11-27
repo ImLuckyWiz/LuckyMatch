@@ -686,6 +686,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics(
     ): Int
+    external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics_from_source(
+    ): Int
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_parse_lyrics(
     ): Int
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_recognize_pcm_i16(
@@ -720,7 +722,9 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_evaluate_sync(`ptr`: Long,`doc`: RustBuffer.ByValue,`positionSec`: Double,`holdGapSec`: Double,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
-    external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_fetch_lyrics(`ptr`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`spotifyTrackId`: RustBuffer.ByValue,`isrc`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,
+    external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_fetch_lyrics(`ptr`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`spotifyTrackId`: RustBuffer.ByValue,`alternateSpotifyIds`: RustBuffer.ByValue,`isrc`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_fetch_lyrics_from_source(`ptr`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`spotifyTrackId`: RustBuffer.ByValue,`alternateSpotifyIds`: RustBuffer.ByValue,`isrc`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_parse_lyrics(`ptr`: Long,`format`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -848,7 +852,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_evaluate_sync() and 0xFFFF) != 53675) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics() and 0xFFFF) != 9329) {
+    if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics() and 0xFFFF) != 60035) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics_from_source() and 0xFFFF) != 17373) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_parse_lyrics() and 0xFFFF) != 17576) {
@@ -1356,7 +1363,9 @@ public interface LuckyMatchClientInterface {
     
     fun `evaluateSync`(`doc`: FfiLyricsDocument, `positionSec`: kotlin.Double, `holdGapSec`: kotlin.Double): FfiSyncSnapshot
     
-    suspend fun `fetchLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?): FfiLyricsResult?
+    suspend fun `fetchLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?): FfiLyricsResult?
+    
+    suspend fun `fetchLyricsFromSource`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?, `source`: FfiLyricsSource): FfiLyricsResult?
     
     fun `parseLyrics`(`format`: kotlin.String, `content`: kotlin.String, `durationMs`: kotlin.ULong?): FfiLyricsDocument?
     
@@ -1500,7 +1509,7 @@ open class LuckyMatchClient: Disposable, AutoCloseable, LuckyMatchClientInterfac
 
     
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `fetchLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?) : FfiLyricsResult? {
+    override suspend fun `fetchLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?) : FfiLyricsResult? {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_luckymatch_ffi_fn_method_luckymatchclient_fetch_lyrics(
@@ -1509,8 +1518,36 @@ open class LuckyMatchClient: Disposable, AutoCloseable, LuckyMatchClientInterfac
         FfiConverterString.lower(`title`),
         FfiConverterString.lower(`artist`),
         FfiConverterOptionalString.lower(`spotifyTrackId`),
+        FfiConverterSequenceString.lower(`alternateSpotifyIds`),
         FfiConverterOptionalString.lower(`isrc`),
         FfiConverterOptionalULong.lower(`durationMs`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_luckymatch_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterOptionalTypeFfiLyricsResult.lift(it) },
+        // Error FFI converter
+        UniffiNullRustCallStatusErrorHandler,
+    )
+    }
+
+    
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `fetchLyricsFromSource`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?, `source`: FfiLyricsSource) : FfiLyricsResult? {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_luckymatch_ffi_fn_method_luckymatchclient_fetch_lyrics_from_source(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`artist`),
+        FfiConverterOptionalString.lower(`spotifyTrackId`),
+        FfiConverterSequenceString.lower(`alternateSpotifyIds`),
+        FfiConverterOptionalString.lower(`isrc`),
+        FfiConverterOptionalULong.lower(`durationMs`),
+        FfiConverterTypeFfiLyricsSource.lower(`source`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -1822,6 +1859,8 @@ data class FfiRecognizedTrack (
     , 
     var `spotifyTrackId`: kotlin.String?
     , 
+    var `alternateSpotifyIds`: List<kotlin.String>
+    , 
     var `durationMs`: kotlin.ULong?
     , 
     var `offsetSec`: kotlin.Double
@@ -1850,6 +1889,7 @@ public object FfiConverterTypeFfiRecognizedTrack: FfiConverterRustBuffer<FfiReco
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
             FfiConverterOptionalString.read(buf),
+            FfiConverterSequenceString.read(buf),
             FfiConverterOptionalULong.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterDouble.read(buf),
@@ -1864,6 +1904,7 @@ public object FfiConverterTypeFfiRecognizedTrack: FfiConverterRustBuffer<FfiReco
             FfiConverterOptionalString.allocationSize(value.`isrc`) +
             FfiConverterOptionalString.allocationSize(value.`appleId`) +
             FfiConverterOptionalString.allocationSize(value.`spotifyTrackId`) +
+            FfiConverterSequenceString.allocationSize(value.`alternateSpotifyIds`) +
             FfiConverterOptionalULong.allocationSize(value.`durationMs`) +
             FfiConverterDouble.allocationSize(value.`offsetSec`) +
             FfiConverterDouble.allocationSize(value.`timeskew`)
@@ -1877,6 +1918,7 @@ public object FfiConverterTypeFfiRecognizedTrack: FfiConverterRustBuffer<FfiReco
             FfiConverterOptionalString.write(value.`isrc`, buf)
             FfiConverterOptionalString.write(value.`appleId`, buf)
             FfiConverterOptionalString.write(value.`spotifyTrackId`, buf)
+            FfiConverterSequenceString.write(value.`alternateSpotifyIds`, buf)
             FfiConverterOptionalULong.write(value.`durationMs`, buf)
             FfiConverterDouble.write(value.`offsetSec`, buf)
             FfiConverterDouble.write(value.`timeskew`, buf)

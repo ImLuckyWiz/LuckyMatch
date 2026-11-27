@@ -408,6 +408,7 @@ impl<'a> WorkerState<'a> {
             title: track.recognition.title.clone(),
             artist: track.recognition.artist.clone(),
             spotify_track_id: track.recognition.spotify_track_id.clone(),
+            alternate_spotify_ids: track.alternate_spotify_ids(),
             isrc: track.recognition.isrc.clone(),
             duration_ms,
         };

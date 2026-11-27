@@ -14,8 +14,9 @@ use tokio::sync::mpsc;
 pub use config::LuckyMatchConfig;
 pub use error::CoreError;
 pub use lyrics::{
-    fetch_lyrics, fetch_lyrics_streaming, LyricsDocument, LyricsKind, LyricsLine, LyricsQuery,
-    LyricsResult, LyricsSource, Syllable, VocalTrack,
+    fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_streaming, fetch_lyrics_streaming_all,
+    LyricsDocument, LyricsKind, LyricsLine, LyricsQuery, LyricsResult, LyricsSource, Syllable,
+    VocalTrack,
 };
 pub use metadata::{SpotifyResolver, SpotifyTrackInfo};
 pub use recognition::{recognize_pcm_16khz, RecognitionMatch};
@@ -34,6 +35,47 @@ pub struct RecognizedTrack {
     pub recognition: RecognitionMatch,
     pub spotify: Option<SpotifyTrackInfo>,
     pub clock: PlaybackClock,
+}
+
+impl RecognizedTrack {
+    /// Collect deduplicated alternate Spotify Track IDs excluding the primary `recognition.spotify_track_id`.
+    pub fn alternate_spotify_ids(&self) -> Vec<String> {
+        let primary = self
+            .recognition
+            .spotify_track_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut alts = Vec::new();
+        if let Some(sp) = &self.spotify {
+            let sp_id = sp.track_id.trim();
+            if !sp_id.is_empty() && primary != Some(sp_id) {
+                alts.push(sp_id.to_string());
+            }
+            for alt in &sp.alternate_track_ids {
+                let id = alt.trim();
+                if !id.is_empty()
+                    && primary != Some(id)
+                    && !alts.iter().any(|existing| existing == id)
+                {
+                    alts.push(id.to_string());
+                }
+            }
+        }
+        alts
+    }
+
+    /// Build a `LyricsQuery` from this recognized track, including alternate Spotify Track IDs.
+    pub fn to_lyrics_query(&self) -> LyricsQuery {
+        LyricsQuery {
+            title: self.recognition.title.clone(),
+            artist: self.recognition.artist.clone(),
+            spotify_track_id: self.recognition.spotify_track_id.clone(),
+            alternate_spotify_ids: self.alternate_spotify_ids(),
+            isrc: self.recognition.isrc.clone(),
+            duration_ms: self.spotify.as_ref().map(|s| s.duration_ms).filter(|&d| d > 0),
+        }
+    }
 }
 
 /// High-level portable facade for song recognition, metadata resolution, and lyrics fetching.
@@ -167,7 +209,7 @@ impl LuckyMatchEngine {
         }))
     }
 
-    /// Stream lyrics from the 6-tier priority waterfall (fast fallback first, syllable upgrade after).
+    /// Stream lyrics from the 6-tier priority waterfall (strictly improving results only).
     pub fn fetch_lyrics_streaming(
         &self,
         query: LyricsQuery,
@@ -175,8 +217,28 @@ impl LuckyMatchEngine {
         fetch_lyrics_streaming(self.client.clone(), self.config.clone(), query)
     }
 
+    /// Stream every non-empty lyrics candidate discovered by the waterfall so callers can
+    /// populate a per-track provider map while picking the highest `quality_score()` in Auto mode.
+    pub fn fetch_lyrics_streaming_all(
+        &self,
+        query: LyricsQuery,
+    ) -> mpsc::UnboundedReceiver<LyricsResult> {
+        fetch_lyrics_streaming_all(self.client.clone(), self.config.clone(), query)
+    }
+
     /// Fetch the best available lyrics document from the 6-tier waterfall.
     pub async fn fetch_lyrics(&self, query: &LyricsQuery) -> Option<LyricsResult> {
         fetch_lyrics(&self.client, &self.config, query).await
+    }
+
+    /// Fetch lyrics directly from a specific provider, bypassing `best_score` short-circuits
+    /// and disk cache overrides. For `SpicyLyrics` and `Amll`, still tries `spotify_track_id`
+    /// followed by `alternate_spotify_ids` preferring `Syllable`.
+    pub async fn fetch_lyrics_for_provider(
+        &self,
+        query: &LyricsQuery,
+        source: LyricsSource,
+    ) -> Option<LyricsResult> {
+        fetch_lyrics_for_provider(&self.client, &self.config, query, source).await
     }
 }

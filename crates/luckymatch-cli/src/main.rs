@@ -202,6 +202,7 @@ async fn cmd_listen(
             title: track.recognition.title.clone(),
             artist: track.recognition.artist.clone(),
             spotify_track_id: track.recognition.spotify_track_id.clone(),
+            alternate_spotify_ids: track.alternate_spotify_ids(),
             isrc: track.recognition.isrc.clone(),
             duration_ms: track.spotify.as_ref().map(|s| s.duration_ms),
         };
@@ -277,6 +278,7 @@ async fn cmd_file(
         title: track.recognition.title.clone(),
         artist: track.recognition.artist.clone(),
         spotify_track_id: track.recognition.spotify_track_id.clone(),
+        alternate_spotify_ids: track.alternate_spotify_ids(),
         isrc: track.recognition.isrc.clone(),
         duration_ms: track.spotify.as_ref().map(|s| s.duration_ms),
     };
@@ -325,6 +327,7 @@ async fn cmd_lyrics(
         title: title.clone(),
         artist: artist.clone(),
         spotify_track_id: spotify_id.clone(),
+        alternate_spotify_ids: Vec::new(),
         isrc,
         duration_ms,
     };

@@ -70,6 +70,7 @@ pub struct FfiRecognizedTrack {
     pub isrc: Option<String>,
     pub apple_id: Option<String>,
     pub spotify_track_id: Option<String>,
+    pub alternate_spotify_ids: Vec<String>,
     pub duration_ms: Option<u64>,
     pub offset_sec: f64,
     pub timeskew: f64,
@@ -179,6 +180,12 @@ impl LuckyMatchClient {
             .await?;
 
         Ok(res.map(|track| {
+            let alternate_spotify_ids = track.alternate_spotify_ids();
+            let duration_ms = track
+                .spotify
+                .as_ref()
+                .map(|sp: &SpotifyTrackInfo| sp.duration_ms)
+                .filter(|&d| d > 0);
             let RecognitionMatch {
                 title,
                 artist,
@@ -191,11 +198,6 @@ impl LuckyMatchClient {
                 timeskew,
                 ..
             } = track.recognition;
-            let duration_ms = track
-                .spotify
-                .as_ref()
-                .map(|sp: &SpotifyTrackInfo| sp.duration_ms)
-                .filter(|&d| d > 0);
             FfiRecognizedTrack {
                 title,
                 artist,
@@ -204,6 +206,7 @@ impl LuckyMatchClient {
                 isrc,
                 apple_id,
                 spotify_track_id,
+                alternate_spotify_ids,
                 duration_ms,
                 offset_sec,
                 timeskew,
@@ -216,6 +219,7 @@ impl LuckyMatchClient {
         title: String,
         artist: String,
         spotify_track_id: Option<String>,
+        alternate_spotify_ids: Vec<String>,
         isrc: Option<String>,
         duration_ms: Option<u64>,
     ) -> Option<FfiLyricsResult> {
@@ -223,10 +227,35 @@ impl LuckyMatchClient {
             title,
             artist,
             spotify_track_id,
+            alternate_spotify_ids,
             isrc,
             duration_ms,
         };
         self.engine.fetch_lyrics(&query).await.map(Into::into)
+    }
+
+    pub async fn fetch_lyrics_from_source(
+        &self,
+        title: String,
+        artist: String,
+        spotify_track_id: Option<String>,
+        alternate_spotify_ids: Vec<String>,
+        isrc: Option<String>,
+        duration_ms: Option<u64>,
+        source: FfiLyricsSource,
+    ) -> Option<FfiLyricsResult> {
+        let query = LyricsQuery {
+            title,
+            artist,
+            spotify_track_id,
+            alternate_spotify_ids,
+            isrc,
+            duration_ms,
+        };
+        self.engine
+            .fetch_lyrics_for_provider(&query, source.into())
+            .await
+            .map(Into::into)
     }
 
     pub fn evaluate_sync(
@@ -287,6 +316,19 @@ impl From<LyricsSource> for FfiLyricsSource {
             LyricsSource::Amll => FfiLyricsSource::Amll,
             LyricsSource::NetEase => FfiLyricsSource::NetEase,
             LyricsSource::LrcLib => FfiLyricsSource::LrcLib,
+        }
+    }
+}
+
+impl From<FfiLyricsSource> for LyricsSource {
+    fn from(s: FfiLyricsSource) -> Self {
+        match s {
+            FfiLyricsSource::Custom => LyricsSource::Custom,
+            FfiLyricsSource::Cache => LyricsSource::Cache,
+            FfiLyricsSource::SpicyLyrics => LyricsSource::SpicyLyrics,
+            FfiLyricsSource::Amll => LyricsSource::Amll,
+            FfiLyricsSource::NetEase => LyricsSource::NetEase,
+            FfiLyricsSource::LrcLib => LyricsSource::LrcLib,
         }
     }
 }
@@ -448,5 +490,54 @@ mod tests {
         assert_eq!(snap.active_index, Some(0));
         assert!(!snap.in_instrumental_gap);
         assert!((snap.lead_syllables[0].progress - 0.5).abs() < 1e-6);
+    }
+
+    #[tokio::test]
+    async fn fetches_lyrics_from_specific_source_via_ffi() {
+        let dir = std::env::temp_dir().join(format!("luckymatch_ffi_src_{}", std::process::id()));
+        let custom_dir = dir.join("custom");
+        let cache_dir = dir.join("cache");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::write(custom_dir.join("sp123.lrc"), "[00:02.00]Custom FFI line\n").unwrap();
+
+        let client = LuckyMatchClient::new(FfiConfig {
+            spotify_client_id: None,
+            spotify_client_secret: None,
+            spicy_lyrics_api_key: None,
+            cache_dir: Some(cache_dir.to_string_lossy().into_owned()),
+            custom_lyrics_dir: Some(custom_dir.to_string_lossy().into_owned()),
+        })
+        .expect("client init");
+
+        let custom = client
+            .fetch_lyrics_from_source(
+                "Title".into(),
+                "Artist".into(),
+                Some("sp123".into()),
+                vec!["alt1".into()],
+                None,
+                Some(20_000),
+                FfiLyricsSource::Custom,
+            )
+            .await
+            .expect("custom lyrics");
+        assert_eq!(custom.source, FfiLyricsSource::Custom);
+        assert_eq!(custom.document.lines[0].text, "Custom FFI line");
+
+        let missing_cache = client
+            .fetch_lyrics_from_source(
+                "Title".into(),
+                "Artist".into(),
+                Some("sp123".into()),
+                vec!["alt1".into()],
+                None,
+                Some(20_000),
+                FfiLyricsSource::Cache,
+            )
+            .await;
+        assert!(missing_cache.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
