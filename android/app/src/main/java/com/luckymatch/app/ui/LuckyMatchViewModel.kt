@@ -147,6 +147,8 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     private var autoSyncJob: Job? = null
     private var updateJob: Job? = null
     private var providerFetchJob: Job? = null
+    @Volatile
+    private var hasFetchedAutoWaterfall: Boolean = false
     private var lastExtractedAccentColor: Color? = null
     private var pendingSeekCandidate: Pair<Double, Long>? = null
     private var awaitingNextSong: Boolean = false
@@ -288,7 +290,11 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         providerFetchJob = null
 
         if (source == null) {
-            val best = state.cachedLyricsBySource.values.maxByOrNull { lyricsQualityScore(it) }
+            val best = if (hasFetchedAutoWaterfall) {
+                state.cachedLyricsBySource.values.maxByOrNull { lyricsQualityScore(it) }
+            } else {
+                null
+            }
             if (best != null) {
                 val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
                 val snap = client.evaluateSync(best.document, pos, state.settings.holdGapSec)
@@ -332,16 +338,23 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
                 val latestState = _uiState.value
                 val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec)
                     ?: latestState.currentPosSec
-                val snap = fetched?.document?.let {
-                    client.evaluateSync(it, latestPos, latestState.settings.holdGapSec)
-                }
+                var appliedLyrics: FfiLyricsResult? = null
                 _uiState.update { cur ->
                     if (cur.track != null && isSameTrack(cur.track, track)) {
-                        if (fetched != null) {
+                        hasFetchedAutoWaterfall = true
+                        val updatedCache = if (fetched != null) {
+                            cur.cachedLyricsBySource + (fetched.source to fetched)
+                        } else {
+                            cur.cachedLyricsBySource
+                        }
+                        val chosen = updatedCache.values.maxByOrNull { lyricsQualityScore(it) } ?: fetched
+                        appliedLyrics = chosen
+                        if (chosen != null) {
+                            val snap = client.evaluateSync(chosen.document, latestPos, cur.settings.holdGapSec)
                             cur.copy(
                                 selectedLyricsSource = null,
-                                lyrics = fetched,
-                                cachedLyricsBySource = cur.cachedLyricsBySource + (fetched.source to fetched),
+                                lyrics = chosen,
+                                cachedLyricsBySource = updatedCache,
                                 isFetchingProviderLyrics = false,
                                 providerError = null,
                                 currentPosSec = latestPos,
@@ -359,7 +372,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
                         cur.copy(lyricsCacheCount = cacheCount)
                     }
                 }
-                if (fetched != null) {
+                if (appliedLyrics != null) {
                     resetSongEndIfBeforeTrigger()
                 }
             }
@@ -1039,6 +1052,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
 
         providerFetchJob?.cancel()
         providerFetchJob = null
+        hasFetchedAutoWaterfall = false
         lastExtractedAccentColor = null
         pendingSeekCandidate = null
         songEndTriggered = false
@@ -1066,6 +1080,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         val fetchedBySource = LinkedHashMap<FfiLyricsSource, FfiLyricsResult>()
         var effectiveSelected: FfiLyricsSource? = preferred
         var lyricsResult: FfiLyricsResult? = null
+        var ranAutoWaterfall = false
 
         if (preferred != null) {
             val prefResult = runCatching {
@@ -1088,6 +1103,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         if (lyricsResult == null) {
+            ranAutoWaterfall = true
             val autoResult = runCatching {
                 client.fetchLyrics(
                     title = match.title,
@@ -1112,6 +1128,9 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         }
         _uiState.update { state ->
             if (state.track != null && isSameTrack(state.track, match)) {
+                if (ranAutoWaterfall) {
+                    hasFetchedAutoWaterfall = true
+                }
                 state.copy(
                     lyrics = lyricsResult,
                     selectedLyricsSource = effectiveSelected,
