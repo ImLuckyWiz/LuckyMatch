@@ -194,10 +194,38 @@ pub fn resolve_writable_config_path(is_dev: bool, appdata_dir: Option<PathBuf>) 
     }
 }
 
-pub fn save_desktop_credentials(cfg: &LuckyMatchConfig) -> Result<PathBuf, String> {
+pub fn save_desktop_credentials_to_path(
+    path: &Path,
+    credentials: &LuckyMatchConfig,
+    fallback_cache_dir: Option<PathBuf>,
+    fallback_custom_dir: Option<PathBuf>,
+) -> Result<(), String> {
+    let existing = if path.exists() {
+        LuckyMatchConfig::load(Some(path))
+    } else {
+        LuckyMatchConfig::default()
+    };
+
+    let merged = LuckyMatchConfig {
+        spotify_client_id: credentials.spotify_client_id.clone(),
+        spotify_client_secret: credentials.spotify_client_secret.clone(),
+        spicy_lyrics_api_key: credentials.spicy_lyrics_api_key.clone(),
+        cache_dir: existing.cache_dir.or(fallback_cache_dir),
+        custom_lyrics_dir: existing.custom_lyrics_dir.or(fallback_custom_dir),
+    };
+
+    merged
+        .save(path)
+        .map_err(|e| format!("failed to save config.json: {e}"))
+}
+
+pub fn save_desktop_credentials(
+    credentials: &LuckyMatchConfig,
+    fallback_cache_dir: Option<PathBuf>,
+    fallback_custom_dir: Option<PathBuf>,
+) -> Result<PathBuf, String> {
     let path = writable_config_path();
-    cfg.save(&path)
-        .map_err(|e| format!("failed to save config.json: {e}"))?;
+    save_desktop_credentials_to_path(&path, credentials, fallback_cache_dir, fallback_custom_dir)?;
     Ok(path)
 }
 
@@ -353,5 +381,60 @@ mod tests {
         };
         assert!(expanded.overlay_window_height() > base.overlay_window_height());
         assert!(expanded.overlay_window_height() <= 520.0);
+    }
+
+    #[test]
+    fn saving_credentials_preserves_existing_custom_dirs_in_config_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "luckymatch_preserve_dirs_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.json");
+
+        // Pre-existing config.json with manually configured cacheDir and customLyricsDir.
+        let initial = LuckyMatchConfig {
+            spotify_client_id: Some("old_id".to_string()),
+            spotify_client_secret: Some("old_sec".to_string()),
+            spicy_lyrics_api_key: None,
+            cache_dir: Some(PathBuf::from(r"D:\CustomCache\lyrics")),
+            custom_lyrics_dir: Some(PathBuf::from(r"D:\CustomLyrics")),
+        };
+        initial.save(&cfg_path).expect("save initial config");
+
+        // Save new credentials with None dirs (simulating Settings Save Keys).
+        let updated_creds = LuckyMatchConfig {
+            spotify_client_id: Some("new_id".to_string()),
+            spotify_client_secret: Some("new_sec".to_string()),
+            spicy_lyrics_api_key: Some("new_spicy".to_string()),
+            cache_dir: None,
+            custom_lyrics_dir: None,
+        };
+        save_desktop_credentials_to_path(&cfg_path, &updated_creds, None, None)
+            .expect("save updated credentials");
+
+        let reloaded = LuckyMatchConfig::load(Some(&cfg_path));
+        assert_eq!(reloaded.spotify_client_id.as_deref(), Some("new_id"));
+        assert_eq!(reloaded.spotify_client_secret.as_deref(), Some("new_sec"));
+        assert_eq!(reloaded.spicy_lyrics_api_key.as_deref(), Some("new_spicy"));
+        assert_eq!(
+            reloaded.cache_dir,
+            Some(PathBuf::from(r"D:\CustomCache\lyrics"))
+        );
+        assert_eq!(
+            reloaded.custom_lyrics_dir,
+            Some(PathBuf::from(r"D:\CustomLyrics"))
+        );
+
+        // Fresh config.json with no pre-existing dirs omits them unless fallback dirs are provided.
+        let fresh_path = dir.join("fresh_config.json");
+        save_desktop_credentials_to_path(&fresh_path, &updated_creds, None, None)
+            .expect("save fresh credentials");
+        let fresh_raw = std::fs::read_to_string(&fresh_path).unwrap();
+        assert!(!fresh_raw.contains("cacheDir"));
+        assert!(!fresh_raw.contains("customLyricsDir"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

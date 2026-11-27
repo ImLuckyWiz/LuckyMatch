@@ -304,7 +304,13 @@ fn fill_default_desktop_dirs(cfg: &mut LuckyMatchConfig) {
     }
 }
 
-fn load_desktop_config() -> LuckyMatchConfig {
+struct LoadedDesktopConfig {
+    resolved: LuckyMatchConfig,
+    explicit_cache_dir: Option<PathBuf>,
+    explicit_custom_dir: Option<PathBuf>,
+}
+
+fn load_desktop_config() -> LoadedDesktopConfig {
     let is_dev = PathBuf::from("Cargo.toml").exists();
     let cwd_cfg = PathBuf::from("config.json");
     let exe_cfg = std::env::current_exe()
@@ -328,12 +334,20 @@ fn load_desktop_config() -> LuckyMatchConfig {
     };
 
     let mut cfg = LuckyMatchConfig::load(config_path.as_deref());
+    let explicit_cache_dir = cfg.cache_dir.clone();
+    let explicit_custom_dir = cfg.custom_lyrics_dir.clone();
     fill_default_desktop_dirs(&mut cfg);
-    cfg
+    LoadedDesktopConfig {
+        resolved: cfg,
+        explicit_cache_dir,
+        explicit_custom_dir,
+    }
 }
 
 struct WorkerState<'a> {
     engine: LuckyMatchEngine,
+    explicit_cache_dir: Option<PathBuf>,
+    explicit_custom_dir: Option<PathBuf>,
     cmd_rx: &'a mut tokio_mpsc::UnboundedReceiver<BackendCommand>,
     event_tx: &'a std_mpsc::Sender<BackendEvent>,
     live_level: &'a Arc<AtomicU32>,
@@ -375,15 +389,12 @@ impl<'a> WorkerState<'a> {
     }
 
     fn reload_config(&mut self, mut incoming: LuckyMatchConfig) {
-        // Persist credentials (and any explicitly supplied paths) to writable config.json.
-        let save_cfg = LuckyMatchConfig {
-            spotify_client_id: incoming.spotify_client_id.clone(),
-            spotify_client_secret: incoming.spotify_client_secret.clone(),
-            spicy_lyrics_api_key: incoming.spicy_lyrics_api_key.clone(),
-            cache_dir: None,
-            custom_lyrics_dir: None,
-        };
-        if let Err(err) = save_desktop_credentials(&save_cfg) {
+        // Persist credentials while preserving any custom cacheDir / customLyricsDir in config.json.
+        if let Err(err) = save_desktop_credentials(
+            &incoming,
+            self.explicit_cache_dir.clone(),
+            self.explicit_custom_dir.clone(),
+        ) {
             let _ = self.event_tx.send(BackendEvent::ConfigSaveError(err.clone()));
             let _ = self
                 .event_tx
@@ -1634,8 +1645,8 @@ async fn worker_loop(
     initial_auto_sync: bool,
     initial_preferred_provider: Option<LyricsSource>,
 ) {
-    let cfg = load_desktop_config();
-    let engine = match LuckyMatchEngine::new(cfg) {
+    let loaded_cfg = load_desktop_config();
+    let engine = match LuckyMatchEngine::new(loaded_cfg.resolved) {
         Ok(e) => e,
         Err(err) => {
             let _ = event_tx.send(BackendEvent::StatusChanged(BackendStatus::Error(
@@ -1652,6 +1663,8 @@ async fn worker_loop(
 
     let mut state = WorkerState {
         engine,
+        explicit_cache_dir: loaded_cfg.explicit_cache_dir,
+        explicit_custom_dir: loaded_cfg.explicit_custom_dir,
         cmd_rx: &mut cmd_rx,
         event_tx: &event_tx,
         live_level: &live_level,
