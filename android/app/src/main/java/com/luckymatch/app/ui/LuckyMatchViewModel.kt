@@ -10,8 +10,10 @@ import com.luckymatch.app.audio.AudioCaptureManager
 import com.luckymatch.app.audio.CaptureSource
 import com.luckymatch.app.audio.MediaProjectionService
 import com.luckymatch.app.audio.ProgressiveOutcome
+import com.luckymatch.app.data.AppSettings
 import com.luckymatch.app.data.Credentials
 import com.luckymatch.app.data.CredentialsStore
+import com.luckymatch.app.data.SettingsStore
 import com.luckymatch.app.update.AppUpdater
 import com.luckymatch.app.update.ReleaseInfo
 import kotlinx.coroutines.CancellationException
@@ -27,11 +29,29 @@ import kotlinx.coroutines.launch
 import uniffi.luckymatch_ffi.FfiException
 import uniffi.luckymatch_ffi.FfiLyricsKind
 import uniffi.luckymatch_ffi.FfiLyricsResult
+import uniffi.luckymatch_ffi.FfiLyricsSource
 import uniffi.luckymatch_ffi.FfiRecognizedTrack
 import uniffi.luckymatch_ffi.FfiSyncSnapshot
 import uniffi.luckymatch_ffi.LuckyMatchClient
 import java.io.File
 import kotlin.math.abs
+
+internal val DEFAULT_ACCENT_COLOR = Color(0xFF38BDF8)
+
+internal fun lyricsSourceLabel(src: FfiLyricsSource): String = when (src) {
+    FfiLyricsSource.CUSTOM -> "Custom"
+    FfiLyricsSource.CACHE -> "Cache"
+    FfiLyricsSource.SPICY_LYRICS -> "Spicy Lyrics"
+    FfiLyricsSource.AMLL -> "AMLL TTML"
+    FfiLyricsSource.NET_EASE -> "NetEase"
+    FfiLyricsSource.LRC_LIB -> "LRCLIB"
+}
+
+internal fun lyricsKindLabel(kind: FfiLyricsKind): String = when (kind) {
+    FfiLyricsKind.SYLLABLE -> "Syllable"
+    FfiLyricsKind.LINE -> "Line"
+    FfiLyricsKind.STATIC -> "Static"
+}
 
 sealed interface RecognitionStatus {
     data object Idle : RecognitionStatus
@@ -59,12 +79,18 @@ data class LuckyMatchUiState(
     val audioLevel: Float = 0f,
     val track: FfiRecognizedTrack? = null,
     val lyrics: FfiLyricsResult? = null,
-    val accentColor: Color = Color(0xFF38BDF8),
+    val selectedLyricsSource: FfiLyricsSource? = null,
+    val cachedLyricsBySource: Map<FfiLyricsSource, FfiLyricsResult> = emptyMap(),
+    val isFetchingProviderLyrics: Boolean = false,
+    val providerError: String? = null,
+    val accentColor: Color = DEFAULT_ACCENT_COLOR,
     val manualOffsetSec: Double = 0.0,
     val isPaused: Boolean = false,
     val currentPosSec: Double = 0.0,
     val syncSnapshot: FfiSyncSnapshot? = null,
     val credentials: Credentials = Credentials(),
+    val settings: AppSettings = AppSettings(),
+    val lyricsCacheCount: Int = 0,
     val updateState: UpdateState = UpdateState.Idle,
 )
 
@@ -99,10 +125,19 @@ private data class AnchorClock(
 
 class LuckyMatchViewModel(application: Application) : AndroidViewModel(application) {
     private val store = CredentialsStore(application.applicationContext)
+    private val settingsStore = SettingsStore(application.applicationContext)
     private var client: LuckyMatchClient = LuckyMatchClient(store.buildFfiConfig())
+    private val initialSettings = settingsStore.load()
 
     private val _uiState = MutableStateFlow(
-        LuckyMatchUiState(credentials = store.load())
+        LuckyMatchUiState(
+            source = initialSettings.defaultSource,
+            autoSync = initialSettings.autoSyncDefault,
+            selectedLyricsSource = initialSettings.preferredLyricsSource,
+            credentials = store.load(),
+            settings = initialSettings,
+            lyricsCacheCount = countCacheFiles(),
+        )
     )
     val uiState: StateFlow<LuckyMatchUiState> = _uiState.asStateFlow()
 
@@ -111,6 +146,8 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     private var identifyIsManual: Boolean = false
     private var autoSyncJob: Job? = null
     private var updateJob: Job? = null
+    private var providerFetchJob: Job? = null
+    private var lastExtractedAccentColor: Color? = null
     private var pendingSeekCandidate: Pair<Double, Long>? = null
     private var awaitingNextSong: Boolean = false
     private var nextSongPrevPosSec: Double = 0.0
@@ -210,6 +247,225 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(credentials = creds) }
     }
 
+    fun updateSettings(settings: AppSettings) {
+        val normalized = settings.normalized()
+        settingsStore.save(normalized)
+        _uiState.update { state ->
+            val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
+            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, normalized.holdGapSec) }
+            val nextAccent = when {
+                !normalized.dynamicAccent -> DEFAULT_ACCENT_COLOR
+                !state.settings.dynamicAccent -> lastExtractedAccentColor ?: DEFAULT_ACCENT_COLOR
+                else -> state.accentColor
+            }
+            state.copy(
+                settings = normalized,
+                accentColor = nextAccent,
+                currentPosSec = pos,
+                syncSnapshot = snap,
+            )
+        }
+    }
+
+    fun clearLyricsCache() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cacheDir = File(getApplication<Application>().applicationContext.cacheDir, "lyrics")
+            if (cacheDir.exists()) {
+                cacheDir.listFiles()?.forEach { child ->
+                    runCatching { child.deleteRecursively() }
+                }
+            }
+            cacheDir.mkdirs()
+            val remaining = countCacheFiles()
+            _uiState.update { it.copy(lyricsCacheCount = remaining) }
+        }
+    }
+
+    fun selectLyricsProvider(source: FfiLyricsSource?) {
+        val state = _uiState.value
+        val track = state.track ?: return
+        providerFetchJob?.cancel()
+        providerFetchJob = null
+
+        if (source == null) {
+            val best = state.cachedLyricsBySource.values.maxByOrNull { lyricsQualityScore(it) }
+            if (best != null) {
+                val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
+                val snap = client.evaluateSync(best.document, pos, state.settings.holdGapSec)
+                _uiState.update { cur ->
+                    if (cur.track != null && isSameTrack(cur.track, track)) {
+                        cur.copy(
+                            selectedLyricsSource = null,
+                            lyrics = best,
+                            isFetchingProviderLyrics = false,
+                            providerError = null,
+                            currentPosSec = pos,
+                            syncSnapshot = snap,
+                        )
+                    } else {
+                        cur
+                    }
+                }
+                resetSongEndIfBeforeTrigger()
+                return
+            }
+
+            _uiState.update {
+                it.copy(
+                    selectedLyricsSource = null,
+                    isFetchingProviderLyrics = true,
+                    providerError = null,
+                )
+            }
+            providerFetchJob = viewModelScope.launch(Dispatchers.IO) {
+                val fetched = runCatching {
+                    client.fetchLyrics(
+                        title = track.title,
+                        artist = track.artist,
+                        spotifyTrackId = track.spotifyTrackId,
+                        alternateSpotifyIds = track.alternateSpotifyIds,
+                        isrc = track.isrc,
+                        durationMs = track.durationMs,
+                    )
+                }.getOrNull()
+                val cacheCount = countCacheFiles()
+                val latestState = _uiState.value
+                val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec)
+                    ?: latestState.currentPosSec
+                val snap = fetched?.document?.let {
+                    client.evaluateSync(it, latestPos, latestState.settings.holdGapSec)
+                }
+                _uiState.update { cur ->
+                    if (cur.track != null && isSameTrack(cur.track, track)) {
+                        if (fetched != null) {
+                            cur.copy(
+                                selectedLyricsSource = null,
+                                lyrics = fetched,
+                                cachedLyricsBySource = cur.cachedLyricsBySource + (fetched.source to fetched),
+                                isFetchingProviderLyrics = false,
+                                providerError = null,
+                                currentPosSec = latestPos,
+                                syncSnapshot = snap,
+                                lyricsCacheCount = cacheCount,
+                            )
+                        } else {
+                            cur.copy(
+                                isFetchingProviderLyrics = false,
+                                providerError = "No lyrics found",
+                                lyricsCacheCount = cacheCount,
+                            )
+                        }
+                    } else {
+                        cur.copy(lyricsCacheCount = cacheCount)
+                    }
+                }
+                if (fetched != null) {
+                    resetSongEndIfBeforeTrigger()
+                }
+            }
+            return
+        }
+
+        val cached = state.cachedLyricsBySource[source]
+        if (cached != null) {
+            val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
+            val snap = client.evaluateSync(cached.document, pos, state.settings.holdGapSec)
+            _uiState.update { cur ->
+                if (cur.track != null && isSameTrack(cur.track, track)) {
+                    cur.copy(
+                        selectedLyricsSource = source,
+                        lyrics = cached,
+                        isFetchingProviderLyrics = false,
+                        providerError = null,
+                        currentPosSec = pos,
+                        syncSnapshot = snap,
+                    )
+                } else {
+                    cur
+                }
+            }
+            resetSongEndIfBeforeTrigger()
+            return
+        }
+
+        _uiState.update {
+            it.copy(
+                isFetchingProviderLyrics = true,
+                providerError = null,
+            )
+        }
+        providerFetchJob = viewModelScope.launch(Dispatchers.IO) {
+            val fetched = runCatching {
+                client.fetchLyricsFromSource(
+                    title = track.title,
+                    artist = track.artist,
+                    spotifyTrackId = track.spotifyTrackId,
+                    alternateSpotifyIds = track.alternateSpotifyIds,
+                    isrc = track.isrc,
+                    durationMs = track.durationMs,
+                    source = source,
+                )
+            }.getOrNull()
+            val cacheCount = countCacheFiles()
+            val latestState = _uiState.value
+            val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec)
+                ?: latestState.currentPosSec
+            val snap = fetched?.document?.let {
+                client.evaluateSync(it, latestPos, latestState.settings.holdGapSec)
+            }
+            _uiState.update { cur ->
+                if (cur.track != null && isSameTrack(cur.track, track)) {
+                    if (fetched != null) {
+                        cur.copy(
+                            selectedLyricsSource = source,
+                            lyrics = fetched,
+                            cachedLyricsBySource = cur.cachedLyricsBySource + (source to fetched),
+                            isFetchingProviderLyrics = false,
+                            providerError = null,
+                            currentPosSec = latestPos,
+                            syncSnapshot = snap,
+                            lyricsCacheCount = cacheCount,
+                        )
+                    } else {
+                        cur.copy(
+                            isFetchingProviderLyrics = false,
+                            providerError = "${lyricsSourceLabel(source)}: unavailable",
+                            lyricsCacheCount = cacheCount,
+                        )
+                    }
+                } else {
+                    cur.copy(lyricsCacheCount = cacheCount)
+                }
+            }
+            if (fetched != null) {
+                resetSongEndIfBeforeTrigger()
+            }
+        }
+    }
+
+    private fun countCacheFiles(): Int {
+        val dir = File(getApplication<Application>().applicationContext.cacheDir, "lyrics")
+        if (!dir.exists()) return 0
+        return dir.walkTopDown().count { it.isFile }
+    }
+
+    private fun lyricsQualityScore(res: FfiLyricsResult): Int {
+        val kindScore = when (res.document.kind) {
+            FfiLyricsKind.SYLLABLE -> 300
+            FfiLyricsKind.LINE -> 200
+            FfiLyricsKind.STATIC -> 100
+        }
+        val sourceScore = when (res.source) {
+            FfiLyricsSource.CUSTOM -> 60
+            FfiLyricsSource.SPICY_LYRICS -> 50
+            FfiLyricsSource.AMLL -> 45
+            FfiLyricsSource.CACHE -> 40
+            FfiLyricsSource.NET_EASE -> 30
+            FfiLyricsSource.LRC_LIB -> 20
+        }
+        return kindScore + sourceScore
+    }
+
     fun setSource(source: CaptureSource) {
         _uiState.update { it.copy(source = source) }
     }
@@ -293,7 +549,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { state ->
             val nextOffset = state.manualOffsetSec + deltaSec
             val pos = clock?.positionAt(SystemClock.elapsedRealtime(), nextOffset) ?: state.currentPosSec
-            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, HOLD_GAP_SEC) }
+            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, state.settings.holdGapSec) }
             state.copy(
                 manualOffsetSec = nextOffset,
                 currentPosSec = pos,
@@ -306,7 +562,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     fun resetOffset() {
         _uiState.update { state ->
             val pos = clock?.positionAt(SystemClock.elapsedRealtime(), 0.0) ?: state.currentPosSec
-            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, HOLD_GAP_SEC) }
+            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, state.settings.holdGapSec) }
             state.copy(
                 manualOffsetSec = 0.0,
                 currentPosSec = pos,
@@ -342,7 +598,9 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         }
         val nextPaused = !currentlyPaused
         val pos = c.positionAt(nowMs, _uiState.value.manualOffsetSec)
-        val snap = _uiState.value.lyrics?.document?.let { client.evaluateSync(it, pos, HOLD_GAP_SEC) }
+        val snap = _uiState.value.lyrics?.document?.let {
+            client.evaluateSync(it, pos, _uiState.value.settings.holdGapSec)
+        }
         _uiState.update {
             it.copy(
                 isPaused = nextPaused,
@@ -368,7 +626,10 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun updateAccentColor(color: Color) {
-        _uiState.update { it.copy(accentColor = color) }
+        lastExtractedAccentColor = color
+        if (_uiState.value.settings.dynamicAccent) {
+            _uiState.update { it.copy(accentColor = color) }
+        }
     }
 
     fun tickFrame() {
@@ -376,7 +637,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         val c = clock ?: return
         if (state.isPaused) return
         val pos = c.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec)
-        val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, HOLD_GAP_SEC) }
+        val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, state.settings.holdGapSec) }
         _uiState.update {
             it.copy(
                 currentPosSec = pos,
@@ -776,9 +1037,13 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
             return
         }
 
+        providerFetchJob?.cancel()
+        providerFetchJob = null
+        lastExtractedAccentColor = null
         pendingSeekCandidate = null
         songEndTriggered = false
         clock = newAnchor
+        val preferred = _uiState.value.settings.preferredLyricsSource
         val pos = newAnchor.positionAt(nowMs, _uiState.value.manualOffsetSec)
         _uiState.update {
             it.copy(
@@ -786,35 +1051,78 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
                 audioLevel = 0f,
                 track = match,
                 lyrics = null,
+                selectedLyricsSource = preferred,
+                cachedLyricsBySource = emptyMap(),
+                isFetchingProviderLyrics = true,
+                providerError = null,
                 syncSnapshot = null,
-                accentColor = Color(0xFF38BDF8),
+                accentColor = DEFAULT_ACCENT_COLOR,
                 isPaused = false,
                 currentPosSec = pos,
             )
         }
         scheduleAutoSyncForCurrentState()
 
-        val lyricsResult = runCatching {
-            client.fetchLyrics(
-                title = match.title,
-                artist = match.artist,
-                spotifyTrackId = match.spotifyTrackId,
-                isrc = match.isrc,
-                durationMs = match.durationMs,
-            )
-        }.getOrNull()
+        val fetchedBySource = LinkedHashMap<FfiLyricsSource, FfiLyricsResult>()
+        var effectiveSelected: FfiLyricsSource? = preferred
+        var lyricsResult: FfiLyricsResult? = null
 
-        val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), _uiState.value.manualOffsetSec) ?: pos
-        val snap = lyricsResult?.document?.let { client.evaluateSync(it, latestPos, HOLD_GAP_SEC) }
+        if (preferred != null) {
+            val prefResult = runCatching {
+                client.fetchLyricsFromSource(
+                    title = match.title,
+                    artist = match.artist,
+                    spotifyTrackId = match.spotifyTrackId,
+                    alternateSpotifyIds = match.alternateSpotifyIds,
+                    isrc = match.isrc,
+                    durationMs = match.durationMs,
+                    source = preferred,
+                )
+            }.getOrNull()
+            if (prefResult != null) {
+                fetchedBySource[preferred] = prefResult
+                lyricsResult = prefResult
+            } else {
+                effectiveSelected = null
+            }
+        }
+
+        if (lyricsResult == null) {
+            val autoResult = runCatching {
+                client.fetchLyrics(
+                    title = match.title,
+                    artist = match.artist,
+                    spotifyTrackId = match.spotifyTrackId,
+                    alternateSpotifyIds = match.alternateSpotifyIds,
+                    isrc = match.isrc,
+                    durationMs = match.durationMs,
+                )
+            }.getOrNull()
+            if (autoResult != null) {
+                fetchedBySource[autoResult.source] = autoResult
+                lyricsResult = autoResult
+            }
+        }
+
+        val cacheCount = countCacheFiles()
+        val latestState = _uiState.value
+        val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec) ?: pos
+        val snap = lyricsResult?.document?.let {
+            client.evaluateSync(it, latestPos, latestState.settings.holdGapSec)
+        }
         _uiState.update { state ->
-            if (state.track?.title == match.title && state.track.artist == match.artist) {
+            if (state.track != null && isSameTrack(state.track, match)) {
                 state.copy(
                     lyrics = lyricsResult,
+                    selectedLyricsSource = effectiveSelected,
+                    cachedLyricsBySource = state.cachedLyricsBySource + fetchedBySource,
+                    isFetchingProviderLyrics = false,
                     currentPosSec = latestPos,
                     syncSnapshot = snap,
+                    lyricsCacheCount = cacheCount,
                 )
             } else {
-                state
+                state.copy(lyricsCacheCount = cacheCount)
             }
         }
         resetSongEndIfBeforeTrigger()
@@ -856,6 +1164,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     override fun onCleared() {
+        providerFetchJob?.cancel()
         updateJob?.cancel()
         autoSyncJob?.cancel()
         identifyJob?.cancel()
@@ -866,7 +1175,6 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     companion object {
         private const val AUTO_SYNC_CAPTURE_SECONDS = 10.5f
         private const val SILENCE_RMS_THRESHOLD = 0.0005f
-        private const val HOLD_GAP_SEC = 2.5
         private const val AUTO_REVERIFY_MS = 45_000L
         private const val AUTO_REVERIFY_SEC = 45.0
         private const val SONG_END_DURATION_BUFFER_SEC = 1.5

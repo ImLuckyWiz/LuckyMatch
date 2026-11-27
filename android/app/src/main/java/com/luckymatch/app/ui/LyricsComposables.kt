@@ -84,6 +84,9 @@ fun LyricsStage(
     snapshot: FfiSyncSnapshot?,
     posSec: Double,
     accentColor: Color,
+    fontScale: Float = 1.0f,
+    showBackgroundVocals: Boolean = true,
+    showInstrumentalDots: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
     val focus = snapshot?.focusIndex?.toInt() ?: 0
@@ -99,7 +102,7 @@ fun LyricsStage(
             .padding(horizontal = 24.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        if (inGap) {
+        if (inGap && showInstrumentalDots) {
             InstrumentalDots(posSec = posSec, accentColor = accentColor)
             Spacer(modifier = Modifier.height(10.dp))
         }
@@ -116,7 +119,7 @@ fun LyricsStage(
                 ) {
                     SyllableLine(
                         syllables = snapshot.leadSyllables,
-                        fontSize = 27.sp,
+                        fontSize = (27f * fontScale).sp,
                         fontWeight = FontWeight.Bold,
                         litColor = Color.White,
                         unlitColor = Color.White.copy(alpha = 0.30f),
@@ -124,25 +127,27 @@ fun LyricsStage(
                         liftActive = true,
                     )
 
-                    for (bg in snapshot.backgroundLines) {
-                        Spacer(modifier = Modifier.height(4.dp))
-                        SyllableLine(
-                            syllables = bg,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            litColor = Color(0xFF9BE7FF),
-                            unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
-                            rightAlign = line.oppositeAligned,
-                            liftActive = false,
-                        )
+                    if (showBackgroundVocals) {
+                        for (bg in snapshot.backgroundLines) {
+                            Spacer(modifier = Modifier.height(4.dp))
+                            SyllableLine(
+                                syllables = bg,
+                                fontSize = (17f * fontScale).sp,
+                                fontWeight = FontWeight.SemiBold,
+                                litColor = Color(0xFF9BE7FF),
+                                unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
+                                rightAlign = line.oppositeAligned,
+                                liftActive = false,
+                            )
+                        }
                     }
                 }
             } else {
                 val (fontSize, baseAlpha) = when (dist) {
-                    0 -> 23.sp to 0.72f
-                    1 -> 19.sp to 0.44f
-                    2 -> 16.5.sp to 0.24f
-                    else -> 15.sp to 0.14f
+                    0 -> (23f * fontScale).sp to 0.72f
+                    1 -> (19f * fontScale).sp to 0.44f
+                    2 -> (16.5f * fontScale).sp to 0.24f
+                    else -> (15f * fontScale).sp to 0.14f
                 }
                 val isPast = active != null && idx < active
                 val finalAlpha = if (isPast) baseAlpha * 0.72f else baseAlpha
