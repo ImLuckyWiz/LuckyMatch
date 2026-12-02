@@ -11,7 +11,7 @@ use crate::settings::{
     open_folder_in_file_manager, parse_hex_rgb, writable_config_path, AccentPreset,
     FONT_SCALE_LARGE, FONT_SCALE_NORMAL, FONT_SCALE_SMALL, FULL_OPACITY_MAX, FULL_OPACITY_MIN,
     GAP_MIN_SEC_MAX, GAP_MIN_SEC_MIN, GapAlignment, GapDirection, GapIndicatorStyle, GapSize,
-    LyricsAlignment, OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN,
+    LyricsAlignment, RomanizationMode, OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -652,6 +652,90 @@ impl LuckyMatchView {
                                         }),
                                     )),
                             ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    setting_row(
+                                        "Romanization",
+                                        "Show Romaji, Korean & Pinyin for non-Latin lyrics",
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .children([
+                                                (RomanizationMode::Off, "roman-mode-off", "Off"),
+                                                (
+                                                    RomanizationMode::Subtitles,
+                                                    "roman-mode-subtitles",
+                                                    "Subtitles",
+                                                ),
+                                                (
+                                                    RomanizationMode::Replace,
+                                                    "roman-mode-replace",
+                                                    "Replace",
+                                                ),
+                                            ]
+                                            .into_iter()
+                                            .map(|(mode, id, label)| {
+                                                pill_button(
+                                                    id,
+                                                    label,
+                                                    s.romanization_mode == mode,
+                                                    accent_bg,
+                                                    accent_border,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.update_settings(window, |cfg| {
+                                                            cfg.romanization_mode = mode;
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            })),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .px_2p5()
+                                        .py_1p5()
+                                        .rounded_md()
+                                        .bg(rgba(0xffffff08))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff10))
+                                        .flex()
+                                        .flex_col()
+                                        .gap_0p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgba(0xffffffd8))
+                                                .child(match s.romanization_mode {
+                                                    RomanizationMode::Off => "Sample: 夜に駆ける  ·  사랑해",
+                                                    RomanizationMode::Subtitles => "Sample: 夜に駆ける  ·  사랑해",
+                                                    RomanizationMode::Replace => {
+                                                        "Sample: yoru ni kakeru  ·  saranghae"
+                                                    }
+                                                }),
+                                        )
+                                        .when(
+                                            s.romanization_mode == RomanizationMode::Subtitles,
+                                            |d| {
+                                                d.child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgba(0xffffff7a))
+                                                        .child("yoru ni kakeru  ·  saranghae"),
+                                                )
+                                            },
+                                        ),
+                                ),
                         )
                         .child(self.render_toggle_row(
                             "toggle-bg-vocals",

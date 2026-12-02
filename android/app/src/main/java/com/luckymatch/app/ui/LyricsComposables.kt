@@ -34,6 +34,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.luckymatch.app.data.AppSettings
 import com.luckymatch.app.data.LyricsAlignment
+import com.luckymatch.app.data.RomanizationMode
 import uniffi.luckymatch_ffi.FfiLyricsDocument
 import uniffi.luckymatch_ffi.FfiSyllableProgress
 import uniffi.luckymatch_ffi.FfiSyncSnapshot
@@ -67,6 +68,7 @@ fun expandForWrapping(syllables: List<FfiSyllableProgress>): List<List<FfiSyllab
             flat.add(
                 FfiSyllableProgress(
                     text = word,
+                    transliteratedText = null,
                     progress = wordProgress,
                     isPartOfWord = if (isLast) syl.isPartOfWord else false,
                 )
@@ -87,6 +89,52 @@ fun expandForWrapping(syllables: List<FfiSyllableProgress>): List<List<FfiSyllab
         groups.add(current)
     }
     return groups
+}
+
+fun romanizedSyllablesForDisplay(
+    syllables: List<FfiSyllableProgress>,
+    lineTranslit: String?,
+): List<FfiSyllableProgress>? {
+    val hasSylTranslit = syllables.any { !it.transliteratedText.isNullOrBlank() }
+    if (hasSylTranslit) {
+        val out = ArrayList<FfiSyllableProgress>(syllables.size)
+        for (syl in syllables) {
+            val raw = syl.transliteratedText ?: syl.text
+            val endsWord = raw.lastOrNull()?.isWhitespace() == true
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty()) {
+                if (endsWord && out.isNotEmpty()) {
+                    val last = out.removeAt(out.lastIndex)
+                    out.add(last.copy(isPartOfWord = false))
+                }
+                continue
+            }
+            out.add(
+                FfiSyllableProgress(
+                    text = trimmed,
+                    transliteratedText = null,
+                    progress = syl.progress,
+                    isPartOfWord = if (endsWord) false else syl.isPartOfWord,
+                )
+            )
+        }
+        return out.takeIf { it.isNotEmpty() }
+    }
+
+    val tr = lineTranslit?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val totalWeight = syllables.sumOf { it.text.length.coerceAtLeast(1) }.coerceAtLeast(1)
+    val weightedSum = syllables.sumOf {
+        it.progress.coerceIn(0.0, 1.0) * it.text.length.coerceAtLeast(1).toDouble()
+    }
+    val progress = if (syllables.isEmpty()) 0.0 else (weightedSum / totalWeight.toDouble()).coerceIn(0.0, 1.0)
+    return listOf(
+        FfiSyllableProgress(
+            text = tr,
+            transliteratedText = null,
+            progress = progress,
+            isPartOfWord = false,
+        )
+    )
 }
 
 @Composable
@@ -157,6 +205,9 @@ fun LyricsStage(
                 else -> LyricsTextAlign.LEFT
             }
 
+            val romanMode = settings.romanizationMode
+            val lineTr = line.transliteratedText?.trim()?.takeIf { it.isNotEmpty() }
+
             if (isActive && snapshot != null) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
@@ -166,28 +217,115 @@ fun LyricsStage(
                         LyricsTextAlign.LEFT -> Alignment.Start
                     },
                 ) {
-                    SyllableLine(
-                        syllables = snapshot.leadSyllables,
-                        fontSize = (27f * fontScale).sp,
-                        fontWeight = FontWeight.Bold,
-                        litColor = Color.White,
-                        unlitColor = Color.White.copy(alpha = 0.30f),
-                        align = lineAlign,
-                        liftActive = true,
-                    )
+                    val leadRom = if (romanMode == RomanizationMode.OFF) {
+                        null
+                    } else {
+                        romanizedSyllablesForDisplay(snapshot.leadSyllables, lineTr)
+                    }
+
+                    when (romanMode) {
+                        RomanizationMode.OFF -> {
+                            SyllableLine(
+                                syllables = snapshot.leadSyllables,
+                                fontSize = (27f * fontScale).sp,
+                                fontWeight = FontWeight.Bold,
+                                litColor = Color.White,
+                                unlitColor = Color.White.copy(alpha = 0.30f),
+                                align = lineAlign,
+                                liftActive = true,
+                            )
+                        }
+                        RomanizationMode.SUBTITLES -> {
+                            SyllableLine(
+                                syllables = snapshot.leadSyllables,
+                                fontSize = (27f * fontScale).sp,
+                                fontWeight = FontWeight.Bold,
+                                litColor = Color.White,
+                                unlitColor = Color.White.copy(alpha = 0.30f),
+                                align = lineAlign,
+                                liftActive = true,
+                            )
+                            if (leadRom != null) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                SyllableLine(
+                                    syllables = leadRom,
+                                    fontSize = (27f * 0.60f * fontScale).coerceAtLeast(12f).sp,
+                                    fontWeight = FontWeight.Medium,
+                                    litColor = Color.White.copy(alpha = 0.87f),
+                                    unlitColor = Color.White.copy(alpha = 0.35f),
+                                    align = lineAlign,
+                                    liftActive = false,
+                                )
+                            }
+                        }
+                        RomanizationMode.REPLACE -> {
+                            SyllableLine(
+                                syllables = leadRom ?: snapshot.leadSyllables,
+                                fontSize = (27f * fontScale).sp,
+                                fontWeight = FontWeight.Bold,
+                                litColor = Color.White,
+                                unlitColor = Color.White.copy(alpha = 0.30f),
+                                align = lineAlign,
+                                liftActive = true,
+                            )
+                        }
+                    }
 
                     if (settings.showBackgroundVocals) {
                         for (bg in snapshot.backgroundLines) {
+                            val bgRom = if (romanMode == RomanizationMode.OFF) {
+                                null
+                            } else {
+                                romanizedSyllablesForDisplay(bg, null)
+                            }
                             Spacer(modifier = Modifier.height(4.dp))
-                            SyllableLine(
-                                syllables = bg,
-                                fontSize = (17f * fontScale).sp,
-                                fontWeight = FontWeight.SemiBold,
-                                litColor = Color(0xFF9BE7FF),
-                                unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
-                                align = lineAlign,
-                                liftActive = false,
-                            )
+                            when (romanMode) {
+                                RomanizationMode.OFF -> {
+                                    SyllableLine(
+                                        syllables = bg,
+                                        fontSize = (17f * fontScale).sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        litColor = Color(0xFF9BE7FF),
+                                        unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
+                                        align = lineAlign,
+                                        liftActive = false,
+                                    )
+                                }
+                                RomanizationMode.SUBTITLES -> {
+                                    SyllableLine(
+                                        syllables = bg,
+                                        fontSize = (17f * fontScale).sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        litColor = Color(0xFF9BE7FF),
+                                        unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
+                                        align = lineAlign,
+                                        liftActive = false,
+                                    )
+                                    if (bgRom != null) {
+                                        Spacer(modifier = Modifier.height(2.dp))
+                                        SyllableLine(
+                                            syllables = bgRom,
+                                            fontSize = (17f * 0.72f * fontScale).coerceAtLeast(11f).sp,
+                                            fontWeight = FontWeight.Medium,
+                                            litColor = Color(0xFF9BE7FF).copy(alpha = 0.80f),
+                                            unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.26f),
+                                            align = lineAlign,
+                                            liftActive = false,
+                                        )
+                                    }
+                                }
+                                RomanizationMode.REPLACE -> {
+                                    SyllableLine(
+                                        syllables = bgRom ?: bg,
+                                        fontSize = (17f * fontScale).sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        litColor = Color(0xFF9BE7FF),
+                                        unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
+                                        align = lineAlign,
+                                        liftActive = false,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -200,20 +338,40 @@ fun LyricsStage(
                 }
                 val isPast = active != null && (idx < active || (idx == active && afterLastLine))
                 val finalAlpha = if (isPast) baseAlpha * 0.72f else baseAlpha
+                val composeAlign = when (lineAlign) {
+                    LyricsTextAlign.CENTER -> TextAlign.Center
+                    LyricsTextAlign.RIGHT -> TextAlign.End
+                    LyricsTextAlign.LEFT -> TextAlign.Start
+                }
+                val primaryText = when (romanMode) {
+                    RomanizationMode.REPLACE -> lineTr ?: line.text
+                    RomanizationMode.OFF, RomanizationMode.SUBTITLES -> line.text
+                }
 
-                Text(
-                    text = line.text,
-                    fontSize = fontSize,
-                    fontWeight = FontWeight.SemiBold,
-                    color = Color.White.copy(alpha = finalAlpha),
-                    lineHeight = fontSize * 1.25f,
-                    textAlign = when (lineAlign) {
-                        LyricsTextAlign.CENTER -> TextAlign.Center
-                        LyricsTextAlign.RIGHT -> TextAlign.End
-                        LyricsTextAlign.LEFT -> TextAlign.Start
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                )
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = primaryText,
+                        fontSize = fontSize,
+                        fontWeight = FontWeight.SemiBold,
+                        color = Color.White.copy(alpha = finalAlpha),
+                        lineHeight = fontSize * 1.25f,
+                        textAlign = composeAlign,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    if (romanMode == RomanizationMode.SUBTITLES && lineTr != null) {
+                        Spacer(modifier = Modifier.height(2.dp))
+                        val subSize = (fontSize.value * 0.66f).coerceAtLeast(11f).sp
+                        Text(
+                            text = lineTr,
+                            fontSize = subSize,
+                            fontWeight = FontWeight.Medium,
+                            color = Color.White.copy(alpha = (finalAlpha * 0.78f).coerceAtMost(0.65f)),
+                            lineHeight = subSize * 1.2f,
+                            textAlign = composeAlign,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
+                }
             }
 
             if (idx + 1 < end) {

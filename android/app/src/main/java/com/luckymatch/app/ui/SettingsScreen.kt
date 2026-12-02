@@ -75,6 +75,7 @@ import com.luckymatch.app.data.GapDirection
 import com.luckymatch.app.data.GapIndicatorStyle
 import com.luckymatch.app.data.GapSize
 import com.luckymatch.app.data.LyricsAlignment
+import com.luckymatch.app.data.RomanizationMode
 import com.luckymatch.app.data.normalizeAccentHex
 import com.luckymatch.app.data.parseAccentHexOrNull
 import uniffi.luckymatch_ffi.FfiLyricsSource
@@ -522,6 +523,69 @@ fun SettingsScreen(
                                                 },
                                                 label = { Text(align.label, fontSize = 13.sp) },
                                                 colors = settingsChipColors(accentColor),
+                                            )
+                                        }
+                                    }
+                                }
+
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Romanization",
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = Color.White,
+                                    )
+                                    Text(
+                                        text = "Show Romaji, Korean & Pinyin for non-Latin lyrics",
+                                        fontSize = 12.sp,
+                                        color = Color.White.copy(alpha = 0.58f),
+                                    )
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                        modifier = Modifier.fillMaxWidth(),
+                                    ) {
+                                        for (mode in RomanizationMode.entries) {
+                                            FilterChip(
+                                                selected = settings.romanizationMode == mode,
+                                                onClick = {
+                                                    onUpdateSettings(settings.copy(romanizationMode = mode))
+                                                },
+                                                label = { Text(mode.label, fontSize = 13.sp) },
+                                                colors = settingsChipColors(accentColor),
+                                            )
+                                        }
+                                    }
+                                    Column(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(Color.White.copy(alpha = 0.04f))
+                                            .border(
+                                                1.dp,
+                                                Color.White.copy(alpha = 0.08f),
+                                                RoundedCornerShape(8.dp),
+                                            )
+                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                                    ) {
+                                        Text(
+                                            text = when (settings.romanizationMode) {
+                                                RomanizationMode.OFF, RomanizationMode.SUBTITLES ->
+                                                    "Sample: 夜に駆ける  ·  사랑해"
+                                                RomanizationMode.REPLACE ->
+                                                    "Sample: yoru ni kakeru  ·  saranghae"
+                                            },
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = Color.White.copy(alpha = 0.86f),
+                                        )
+                                        if (settings.romanizationMode == RomanizationMode.SUBTITLES) {
+                                            Text(
+                                                text = "yoru ni kakeru  ·  saranghae",
+                                                fontSize = 11.sp,
+                                                color = Color.White.copy(alpha = 0.52f),
                                             )
                                         }
                                     }

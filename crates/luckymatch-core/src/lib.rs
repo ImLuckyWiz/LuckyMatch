@@ -15,8 +15,8 @@ pub use config::LuckyMatchConfig;
 pub use error::CoreError;
 pub use lyrics::{
     fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_streaming, fetch_lyrics_streaming_all,
-    LyricsDocument, LyricsKind, LyricsLine, LyricsQuery, LyricsResult, LyricsSource, Syllable,
-    VocalTrack,
+    populate_romanization, romanize_line, LyricsDocument, LyricsKind, LyricsLine, LyricsQuery,
+    LyricsResult, LyricsSource, Syllable, VocalTrack,
 };
 pub use metadata::{SpotifyResolver, SpotifyTrackInfo};
 pub use recognition::{recognize_pcm_16khz, RecognitionMatch};

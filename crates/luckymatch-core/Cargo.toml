@@ -27,3 +27,7 @@ roxmltree = "0.21"
 url = "2.5"
 urlencoding = "2.1"
 regex = "1.11"
+
+# Offline romanization (Japanese Kanji/Kana + Chinese Pinyin; Korean Hangul is algorithmic)
+lindera-segmenter = { version = "7.3", default-features = false, features = ["embed-ipadic"] }
+pinyin = { version = "0.11", default-features = false, features = ["plain"] }

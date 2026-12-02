@@ -152,7 +152,13 @@ impl LyricsDocument {
                     }
 
                     let text = join_syllables_text(&lead.syllables, false);
-                    let transliterated_text = join_syllables_translit(&lead.syllables);
+                    let transliterated_text = item
+                        .get("TransliteratedText")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .or_else(|| join_syllables_translit(&lead.syllables));
 
                     lines.push(LyricsLine {
                         start_time: lead.start_time,
@@ -243,6 +249,9 @@ impl LyricsDocument {
                         json!(line.opposite_aligned),
                     );
                     obj.insert("Lead".to_string(), vocal_track_to_json(&line.lead));
+                    if let Some(tr) = &line.transliterated_text {
+                        obj.insert("TransliteratedText".to_string(), json!(tr));
+                    }
                     if !line.background.is_empty() {
                         obj.insert(
                             "Background".to_string(),
@@ -406,11 +415,12 @@ fn join_syllables_translit(syllables: &[Syllable]) -> Option<String> {
             .as_deref()
             .unwrap_or(&syl.text);
         out.push_str(piece);
-        if i + 1 < syllables.len() && !syl.is_part_of_word {
+        if i + 1 < syllables.len() && !syl.is_part_of_word && !piece.ends_with(char::is_whitespace) {
             out.push(' ');
         }
     }
-    Some(out)
+    let trimmed = out.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
 
 #[cfg(test)]

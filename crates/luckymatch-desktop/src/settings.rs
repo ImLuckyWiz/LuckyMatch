@@ -71,6 +71,14 @@ pub enum LyricsAlignment {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum RomanizationMode {
+    Off,
+    #[default]
+    Subtitles,
+    Replace,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum AccentPreset {
     #[default]
     Dynamic,
@@ -137,6 +145,7 @@ pub struct DesktopSettings {
     pub gap_size: GapSize,
     pub gap_alignment: GapAlignment,
     pub lyrics_alignment: LyricsAlignment,
+    pub romanization_mode: RomanizationMode,
     pub accent_preset: AccentPreset,
     pub custom_accent_hex: String,
     pub reduce_motion: bool,
@@ -167,6 +176,7 @@ impl Default for DesktopSettings {
             gap_size: GapSize::Medium,
             gap_alignment: GapAlignment::Left,
             lyrics_alignment: LyricsAlignment::Default,
+            romanization_mode: RomanizationMode::Subtitles,
             accent_preset: AccentPreset::Dynamic,
             custom_accent_hex: DEFAULT_CUSTOM_ACCENT_HEX.to_string(),
             reduce_motion: false,
@@ -423,6 +433,7 @@ mod tests {
         assert_eq!(s.gap_size, GapSize::Medium);
         assert_eq!(s.gap_alignment, GapAlignment::Left);
         assert_eq!(s.lyrics_alignment, LyricsAlignment::Default);
+        assert_eq!(s.romanization_mode, RomanizationMode::Subtitles);
         assert_eq!(s.accent_preset, AccentPreset::Dynamic);
         assert_eq!(s.custom_accent_hex, "#7C5CFF");
         assert!(!s.reduce_motion);
@@ -494,6 +505,7 @@ mod tests {
             gap_size: GapSize::Large,
             gap_alignment: GapAlignment::Center,
             lyrics_alignment: LyricsAlignment::Center,
+            romanization_mode: RomanizationMode::Replace,
             accent_preset: AccentPreset::Custom,
             custom_accent_hex: "#2BB673".to_string(),
             reduce_motion: true,
@@ -523,6 +535,7 @@ mod tests {
         assert_eq!(legacy.accent_preset, AccentPreset::Sky);
         assert!(legacy.show_background_vocals);
         assert_eq!(legacy.overlay_next_lines, 1);
+        assert_eq!(legacy.romanization_mode, RomanizationMode::Subtitles);
 
         assert_eq!(parse_hex_rgb("2f9bff"), Some((47, 155, 255)));
         assert_eq!(normalize_hex(" #2bb673 "), Some("#2BB673".to_string()));

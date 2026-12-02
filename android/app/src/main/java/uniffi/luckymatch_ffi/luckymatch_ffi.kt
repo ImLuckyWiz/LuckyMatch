@@ -2114,6 +2114,8 @@ public object FfiConverterTypeFfiSyllable: FfiConverterRustBuffer<FfiSyllable> {
 data class FfiSyllableProgress (
     var `text`: kotlin.String
     , 
+    var `transliteratedText`: kotlin.String?
+    , 
     var `progress`: kotlin.Double
     , 
     var `isPartOfWord`: kotlin.Boolean
@@ -2134,6 +2136,7 @@ public object FfiConverterTypeFfiSyllableProgress: FfiConverterRustBuffer<FfiSyl
     override fun read(buf: ByteBuffer): FfiSyllableProgress {
         return FfiSyllableProgress(
             FfiConverterString.read(buf),
+            FfiConverterOptionalString.read(buf),
             FfiConverterDouble.read(buf),
             FfiConverterBoolean.read(buf),
         )
@@ -2141,12 +2144,14 @@ public object FfiConverterTypeFfiSyllableProgress: FfiConverterRustBuffer<FfiSyl
 
     override fun allocationSize(value: FfiSyllableProgress) = (
             FfiConverterString.allocationSize(value.`text`) +
+            FfiConverterOptionalString.allocationSize(value.`transliteratedText`) +
             FfiConverterDouble.allocationSize(value.`progress`) +
             FfiConverterBoolean.allocationSize(value.`isPartOfWord`)
     )
 
     override fun write(value: FfiSyllableProgress, buf: ByteBuffer) {
             FfiConverterString.write(value.`text`, buf)
+            FfiConverterOptionalString.write(value.`transliteratedText`, buf)
             FfiConverterDouble.write(value.`progress`, buf)
             FfiConverterBoolean.write(value.`isPartOfWord`, buf)
     }

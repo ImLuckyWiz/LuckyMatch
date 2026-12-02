@@ -37,6 +37,12 @@ enum class LyricsAlignment(val label: String) {
     CENTER("Center"),
 }
 
+enum class RomanizationMode(val label: String) {
+    OFF("Off"),
+    SUBTITLES("Subtitles"),
+    REPLACE("Replace"),
+}
+
 enum class AccentPreset(val label: String, val colorLong: Long?) {
     DYNAMIC("Dynamic", null),
     SKY("Sky", 0xFF2F9BFF),
@@ -82,6 +88,7 @@ data class AppSettings(
     val gapSize: GapSize = GapSize.MEDIUM,
     val gapAlignment: GapAlignment = GapAlignment.LEFT,
     val lyricsAlignment: LyricsAlignment = LyricsAlignment.DEFAULT,
+    val romanizationMode: RomanizationMode = RomanizationMode.SUBTITLES,
     val accentPreset: AccentPreset = AccentPreset.DYNAMIC,
     val customAccentHex: String = DEFAULT_CUSTOM_ACCENT_HEX,
     val reduceMotion: Boolean = false,
@@ -167,6 +174,9 @@ class SettingsStore(private val context: Context) {
         val lyricsAlignment = prefs.getString(KEY_LYRICS_ALIGN, null)
             ?.let { raw -> LyricsAlignment.entries.firstOrNull { it.name == raw } }
             ?: LyricsAlignment.DEFAULT
+        val romanizationMode = prefs.getString(KEY_ROMANIZATION_MODE, null)
+            ?.let { raw -> RomanizationMode.entries.firstOrNull { it.name == raw } }
+            ?: RomanizationMode.SUBTITLES
 
         val accentPreset = prefs.getString(KEY_ACCENT_PRESET, null)
             ?.let { raw -> AccentPreset.entries.firstOrNull { it.name == raw } }
@@ -214,6 +224,7 @@ class SettingsStore(private val context: Context) {
             gapSize = gapSize,
             gapAlignment = gapAlignment,
             lyricsAlignment = lyricsAlignment,
+            romanizationMode = romanizationMode,
             accentPreset = accentPreset,
             customAccentHex = customAccentHex,
             reduceMotion = reduceMotion,
@@ -239,6 +250,7 @@ class SettingsStore(private val context: Context) {
             .putString(KEY_GAP_SIZE, clean.gapSize.name)
             .putString(KEY_GAP_ALIGN, clean.gapAlignment.name)
             .putString(KEY_LYRICS_ALIGN, clean.lyricsAlignment.name)
+            .putString(KEY_ROMANIZATION_MODE, clean.romanizationMode.name)
             .putString(KEY_ACCENT_PRESET, clean.accentPreset.name)
             .putString(KEY_CUSTOM_ACCENT_HEX, clean.customAccentHex)
             .putBoolean(KEY_REDUCE_MOTION, clean.reduceMotion)
@@ -269,6 +281,7 @@ class SettingsStore(private val context: Context) {
         private const val KEY_GAP_SIZE = "gap_size"
         private const val KEY_GAP_ALIGN = "gap_alignment"
         private const val KEY_LYRICS_ALIGN = "lyrics_alignment"
+        private const val KEY_ROMANIZATION_MODE = "romanization_mode"
         private const val KEY_ACCENT_PRESET = "accent_preset"
         private const val KEY_CUSTOM_ACCENT_HEX = "custom_accent_hex"
         private const val KEY_REDUCE_MOTION = "reduce_motion"

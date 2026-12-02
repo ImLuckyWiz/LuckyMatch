@@ -28,6 +28,31 @@ pub enum KaraokeExit {
     ResyncRequested(f64),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CliRomanizationMode {
+    Subtitles,
+    Replace,
+    Off,
+}
+
+impl CliRomanizationMode {
+    fn next(self) -> Self {
+        match self {
+            Self::Subtitles => Self::Replace,
+            Self::Replace => Self::Off,
+            Self::Off => Self::Subtitles,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Subtitles => "sub",
+            Self::Replace => "replace",
+            Self::Off => "off",
+        }
+    }
+}
+
 struct TerminalGuard;
 
 impl Drop for TerminalGuard {
@@ -52,6 +77,7 @@ pub async fn run_karaoke(
 
     let mut current: Option<LyricsResult> = initial_doc;
     let mut last_render = Instant::now() - Duration::from_secs(1);
+    let mut roman_mode = CliRomanizationMode::Subtitles;
 
     loop {
         while let Ok(incoming) = lyrics_rx.try_recv() {
@@ -84,6 +110,9 @@ pub async fn run_karaoke(
                             clock.pause();
                         }
                     }
+                    KeyCode::Char('t') => {
+                        roman_mode = roman_mode.next();
+                    }
                     KeyCode::Char('r') if allow_resync => {
                         return Ok(KaraokeExit::ResyncRequested(clock.manual_offset_sec()));
                     }
@@ -93,7 +122,7 @@ pub async fn run_karaoke(
         }
 
         if last_render.elapsed() >= Duration::from_millis(33) {
-            render_frame(&mut out, &meta, clock, current.as_ref(), allow_resync)?;
+            render_frame(&mut out, &meta, clock, current.as_ref(), allow_resync, roman_mode)?;
             last_render = Instant::now();
         }
 
@@ -107,6 +136,7 @@ fn render_frame<W: Write>(
     clock: &PlaybackClock,
     lyrics: Option<&LyricsResult>,
     allow_resync: bool,
+    roman_mode: CliRomanizationMode,
 ) -> Result<()> {
     let pos = clock.position_now();
     queue!(out, BeginSynchronizedUpdate, MoveTo(0, 0))?;
@@ -156,7 +186,7 @@ fn render_frame<W: Write>(
             write!(out, "\r\n")?;
         }
         Some(res) => {
-            render_lyrics_body(out, &res.document, pos, clock.hold_gap_sec)?;
+            render_lyrics_body(out, &res.document, pos, clock.hold_gap_sec, roman_mode)?;
         }
     }
 
@@ -166,12 +196,14 @@ fn render_frame<W: Write>(
     if allow_resync {
         write!(
             out,
-            "Controls: [ -0.2s  |  ] +0.2s  |  0 reset  |  Space pause  |  r re-sync  |  q quit"
+            "Controls: [ -0.2s  |  ] +0.2s  |  0 reset  |  Space pause  |  t roman: {}  |  r re-sync  |  q quit",
+            roman_mode.label()
         )?;
     } else {
         write!(
             out,
-            "Controls: [ -0.2s  |  ] +0.2s  |  0 reset  |  Space pause  |  q quit"
+            "Controls: [ -0.2s  |  ] +0.2s  |  0 reset  |  Space pause  |  t roman: {}  |  q quit",
+            roman_mode.label()
         )?;
     }
     queue!(
@@ -190,6 +222,7 @@ fn render_lyrics_body<W: Write>(
     doc: &LyricsDocument,
     pos: f64,
     hold_gap_sec: f64,
+    roman_mode: CliRomanizationMode,
 ) -> Result<()> {
     let snap = evaluate_lyrics(doc, pos, hold_gap_sec);
     let focus = snap.focus_index.unwrap_or(0);
@@ -200,16 +233,50 @@ fn render_lyrics_body<W: Write>(
         let line = &doc.lines[idx];
         let is_active =
             snap.active_index == Some(idx) && !snap.in_instrumental_gap && !snap.after_last_line;
+        let line_tr = line
+            .transliterated_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         if is_active {
+            let lead_display = if roman_mode == CliRomanizationMode::Replace {
+                romanized_cli_syllables(&snap.lead_syllables, line_tr)
+            } else {
+                None
+            };
             write!(out, "  ▶ ")?;
-            render_syllable_row(out, &snap.lead_syllables, Color::Green, Color::DarkGrey)?;
+            render_syllable_row(
+                out,
+                lead_display.as_deref().unwrap_or(&snap.lead_syllables),
+                Color::Green,
+                Color::DarkGrey,
+            )?;
             queue!(out, Clear(ClearType::UntilNewLine))?;
             write!(out, "\r\n")?;
 
+            if roman_mode == CliRomanizationMode::Subtitles {
+                if let Some(rom) = romanized_cli_syllables(&snap.lead_syllables, line_tr) {
+                    write!(out, "      ")?;
+                    render_syllable_row(&mut *out, &rom, Color::White, Color::DarkGrey)?;
+                    queue!(out, Clear(ClearType::UntilNewLine))?;
+                    write!(out, "\r\n")?;
+                }
+            }
+
             for bg in &snap.background_lines {
+                let bg_display = if roman_mode == CliRomanizationMode::Replace {
+                    romanized_cli_syllables(bg, None)
+                } else {
+                    None
+                };
                 write!(out, "      ")?;
-                render_syllable_row(out, bg, Color::Cyan, Color::DarkGrey)?;
+                render_syllable_row(
+                    out,
+                    bg_display.as_deref().unwrap_or(bg),
+                    Color::Cyan,
+                    Color::DarkGrey,
+                )?;
                 queue!(out, Clear(ClearType::UntilNewLine))?;
                 write!(out, "\r\n")?;
             }
@@ -221,10 +288,23 @@ fn render_lyrics_body<W: Write>(
             } else {
                 Color::Grey
             };
+            let display_text = if roman_mode == CliRomanizationMode::Replace {
+                line_tr.unwrap_or(&line.text)
+            } else {
+                &line.text
+            };
             queue!(out, SetForegroundColor(color))?;
-            write!(out, "    {}", line.text)?;
+            write!(out, "    {}", display_text)?;
             queue!(out, ResetColor, Clear(ClearType::UntilNewLine))?;
             write!(out, "\r\n")?;
+            if roman_mode == CliRomanizationMode::Subtitles {
+                if let Some(tr) = line_tr {
+                    queue!(out, SetForegroundColor(Color::DarkGrey))?;
+                    write!(out, "      {tr}")?;
+                    queue!(out, ResetColor, Clear(ClearType::UntilNewLine))?;
+                    write!(out, "\r\n")?;
+                }
+            }
         }
     }
 
@@ -246,6 +326,45 @@ fn render_lyrics_body<W: Write>(
     }
 
     Ok(())
+}
+
+fn romanized_cli_syllables(
+    syllables: &[SyllableProgress],
+    line_translit: Option<&str>,
+) -> Option<Vec<SyllableProgress>> {
+    if syllables
+        .iter()
+        .any(|s| s.transliterated_text.as_deref().is_some_and(|t| !t.trim().is_empty()))
+    {
+        let out: Vec<SyllableProgress> = syllables
+            .iter()
+            .filter_map(|s| {
+                let raw = s.transliterated_text.as_deref().unwrap_or(&s.text);
+                let ends_word = raw.ends_with(char::is_whitespace);
+                let trimmed = raw.trim();
+                (!trimmed.is_empty()).then(|| SyllableProgress {
+                    text: trimmed.to_string(),
+                    transliterated_text: None,
+                    progress: s.progress,
+                    is_part_of_word: if ends_word { false } else { s.is_part_of_word },
+                })
+            })
+            .collect();
+        return (!out.is_empty()).then_some(out);
+    }
+
+    let tr = line_translit.map(str::trim).filter(|s| !s.is_empty())?;
+    let avg = if syllables.is_empty() {
+        0.0
+    } else {
+        syllables.iter().map(|s| s.progress).sum::<f64>() / syllables.len() as f64
+    };
+    Some(vec![SyllableProgress {
+        text: tr.to_string(),
+        transliterated_text: None,
+        progress: avg,
+        is_part_of_word: false,
+    }])
 }
 
 fn render_syllable_row<W: Write>(

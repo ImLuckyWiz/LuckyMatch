@@ -64,11 +64,6 @@ pub fn parse_ttml(xml: &str) -> Option<LyricsDocument> {
                 "x-roman" => {
                     let roman = collect_plain_text(child, false).trim().to_string();
                     if !roman.is_empty() {
-                        if let Some(last) = lead_syllables.last_mut() {
-                            if last.transliterated_text.is_none() {
-                                last.transliterated_text = Some(roman.clone());
-                            }
-                        }
                         line_translit = Some(match line_translit {
                             Some(prev) => format!("{prev} {roman}"),
                             None => roman,

@@ -3,10 +3,10 @@ use std::time::Instant;
 
 use luckymatch_core::lyrics::{lrc::parse_lrc, ttml::parse_ttml, yrc::parse_yrc};
 use luckymatch_core::{
-    evaluate_lyrics, evaluate_lyrics_with_config, ActiveGap, CoreError, GapConfig, GapKind,
-    LuckyMatchConfig, LuckyMatchEngine, LyricsDocument, LyricsKind, LyricsLine, LyricsQuery,
-    LyricsResult, LyricsSource, RecognitionMatch, SpotifyTrackInfo, Syllable, SyllableProgress,
-    SyncSnapshot, VocalTrack,
+    evaluate_lyrics, evaluate_lyrics_with_config, populate_romanization, ActiveGap, CoreError,
+    GapConfig, GapKind, LuckyMatchConfig, LuckyMatchEngine, LyricsDocument, LyricsKind,
+    LyricsLine, LyricsQuery, LyricsResult, LyricsSource, RecognitionMatch, SpotifyTrackInfo,
+    Syllable, SyllableProgress, SyncSnapshot, VocalTrack,
 };
 
 uniffi::setup_scaffolding!();
@@ -137,6 +137,7 @@ pub struct FfiLyricsResult {
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSyllableProgress {
     pub text: String,
+    pub transliterated_text: Option<String>,
     pub progress: f64,
     pub is_part_of_word: bool,
 }
@@ -311,7 +312,7 @@ impl LuckyMatchClient {
         content: String,
         duration_ms: Option<u64>,
     ) -> Option<FfiLyricsDocument> {
-        let doc = match format.to_ascii_lowercase().as_str() {
+        let mut doc = match format.to_ascii_lowercase().as_str() {
             "ttml" => parse_ttml(&content),
             "yrc" => parse_yrc(&content),
             "lrc" => parse_lrc(&content, duration_ms),
@@ -320,6 +321,7 @@ impl LuckyMatchClient {
                 .and_then(|v| LyricsDocument::from_spicy_or_cache_json(&v)),
             _ => None,
         }?;
+        populate_romanization(&mut doc);
         Some(doc.into())
     }
 }
@@ -475,6 +477,7 @@ impl From<SyllableProgress> for FfiSyllableProgress {
     fn from(p: SyllableProgress) -> Self {
         Self {
             text: p.text,
+            transliterated_text: p.transliterated_text,
             progress: p.progress,
             is_part_of_word: p.is_part_of_word,
         }
@@ -626,5 +629,44 @@ mod tests {
         assert!(missing_cache.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn romanizes_japanese_and_korean_lyrics_via_ffi_surface() {
+        let client = LuckyMatchClient::new(FfiConfig {
+            spotify_client_id: None,
+            spotify_client_secret: None,
+            spicy_lyrics_api_key: None,
+            cache_dir: None,
+            custom_lyrics_dir: None,
+        })
+        .expect("client init");
+
+        let lrc_doc = client
+            .parse_lyrics(
+                "lrc".to_string(),
+                "[00:02.00]夜に駆ける\n[00:06.00]사랑해".to_string(),
+                Some(12_000),
+            )
+            .expect("lrc parse");
+        assert_eq!(
+            lrc_doc.lines[0].transliterated_text.as_deref(),
+            Some("yoru ni kakeru")
+        );
+        assert_eq!(
+            lrc_doc.lines[1].transliterated_text.as_deref(),
+            Some("saranghae")
+        );
+
+        let gap_cfg = FfiGapConfig {
+            min_gap_sec: 4.0,
+            show_intro: true,
+            lead_in_sec: 0.5,
+        };
+        let snap = client.evaluate_sync_with_config(&lrc_doc, 3.0, gap_cfg);
+        assert_eq!(
+            snap.lead_syllables[0].transliterated_text.as_deref(),
+            Some("yoru ni kakeru")
+        );
     }
 }

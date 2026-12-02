@@ -20,7 +20,9 @@ use crate::backend::{
     UpdateState,
 };
 use crate::gap_indicator::{render_gap_indicator, GapRenderParams, PREVIEW_CYCLE_SEC};
-use crate::settings::{normalize_hex, AccentPreset, DesktopSettings, LyricsAlignment};
+use crate::settings::{
+    normalize_hex, AccentPreset, DesktopSettings, LyricsAlignment, RomanizationMode,
+};
 use crate::settings_view::{sanitize_clipboard_text, SettingsField, SettingsTab};
 use crate::win32_window;
 
@@ -1784,6 +1786,13 @@ impl LuckyMatchView {
                 TextAlignMode::Left
             };
 
+            let roman_mode = self.settings.romanization_mode;
+            let line_tr = line
+                .transliterated_text
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
             if is_active {
                 let mut active_box = div()
                     .w_full()
@@ -1795,28 +1804,117 @@ impl LuckyMatchView {
                     .when(line_align == TextAlignMode::Right, |d| d.items_end());
 
                 let lead_px = (if self.compact_mode { 22.0 } else { 27.0 }) * scale;
-                active_box = active_box.child(render_syllable_line(
-                    &snap.lead_syllables,
-                    lead_px,
-                    FontWeight::BOLD,
-                    rgb(0xffffff),
-                    rgba(0xffffff4d),
-                    line_align,
-                    true,
-                ));
+                let lead_rom = if roman_mode == RomanizationMode::Off {
+                    None
+                } else {
+                    romanized_syllables_for_display(&snap.lead_syllables, line_tr)
+                };
+
+                match roman_mode {
+                    RomanizationMode::Off => {
+                        active_box = active_box.child(render_syllable_line(
+                            &snap.lead_syllables,
+                            lead_px,
+                            FontWeight::BOLD,
+                            rgb(0xffffff),
+                            rgba(0xffffff4d),
+                            line_align,
+                            true,
+                        ));
+                    }
+                    RomanizationMode::Subtitles => {
+                        active_box = active_box.child(render_syllable_line(
+                            &snap.lead_syllables,
+                            lead_px,
+                            FontWeight::BOLD,
+                            rgb(0xffffff),
+                            rgba(0xffffff4d),
+                            line_align,
+                            true,
+                        ));
+                        if let Some(rom) = lead_rom {
+                            active_box = active_box.child(render_syllable_line(
+                                &rom,
+                                (lead_px * 0.60).max(12.0),
+                                FontWeight::MEDIUM,
+                                rgba(0xffffffdd),
+                                rgba(0xffffff59),
+                                line_align,
+                                false,
+                            ));
+                        }
+                    }
+                    RomanizationMode::Replace => {
+                        let display_syls = lead_rom.as_deref().unwrap_or(&snap.lead_syllables);
+                        active_box = active_box.child(render_syllable_line(
+                            display_syls,
+                            lead_px,
+                            FontWeight::BOLD,
+                            rgb(0xffffff),
+                            rgba(0xffffff4d),
+                            line_align,
+                            true,
+                        ));
+                    }
+                }
 
                 if self.settings.show_background_vocals {
                     let bg_px = (if self.compact_mode { 15.0 } else { 17.0 }) * scale;
                     for bg in &snap.background_lines {
-                        active_box = active_box.child(render_syllable_line(
-                            bg,
-                            bg_px,
-                            FontWeight::SEMIBOLD,
-                            rgb(0x9be7ff),
-                            rgba(0x9be7ff44),
-                            line_align,
-                            false,
-                        ));
+                        let bg_rom = if roman_mode == RomanizationMode::Off {
+                            None
+                        } else {
+                            romanized_syllables_for_display(bg, None)
+                        };
+                        match roman_mode {
+                            RomanizationMode::Off => {
+                                active_box = active_box.child(render_syllable_line(
+                                    bg,
+                                    bg_px,
+                                    FontWeight::SEMIBOLD,
+                                    rgb(0x9be7ff),
+                                    rgba(0x9be7ff44),
+                                    line_align,
+                                    false,
+                                ));
+                            }
+                            RomanizationMode::Subtitles => {
+                                active_box = active_box.child(render_syllable_line(
+                                    bg,
+                                    bg_px,
+                                    FontWeight::SEMIBOLD,
+                                    rgb(0x9be7ff),
+                                    rgba(0x9be7ff44),
+                                    line_align,
+                                    false,
+                                ));
+                                if !self.compact_mode {
+                                    if let Some(rom) = bg_rom {
+                                        active_box = active_box.child(render_syllable_line(
+                                            &rom,
+                                            (bg_px * 0.72).max(11.0),
+                                            FontWeight::MEDIUM,
+                                            rgba(0x9be7ffcc),
+                                            rgba(0x9be7ff44),
+                                            line_align,
+                                            false,
+                                        ));
+                                    }
+                                }
+                            }
+                            RomanizationMode::Replace => {
+                                let display_bg = bg_rom.as_deref().unwrap_or(bg);
+                                active_box = active_box.child(render_syllable_line(
+                                    display_bg,
+                                    bg_px,
+                                    FontWeight::SEMIBOLD,
+                                    rgb(0x9be7ff),
+                                    rgba(0x9be7ff44),
+                                    line_align,
+                                    false,
+                                ));
+                            }
+                        }
                     }
                 }
 
@@ -1832,23 +1930,59 @@ impl LuckyMatchView {
                 let past = snap.active_index.is_some_and(|a| idx < a);
                 let final_alpha = if past { opacity * 0.72 } else { opacity };
 
-                list = list.child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .when(line_align == TextAlignMode::Center, |d| d.text_center())
-                        .when(line_align == TextAlignMode::Right, |d| d.text_right())
-                        .text_size(px(font_px))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(Rgba {
-                            r: 1.0,
-                            g: 1.0,
-                            b: 1.0,
-                            a: final_alpha,
-                        })
-                        .child(line.text.clone()),
-                );
+                let primary_text = match roman_mode {
+                    RomanizationMode::Replace => {
+                        line_tr.unwrap_or(&line.text).to_string()
+                    }
+                    RomanizationMode::Off | RomanizationMode::Subtitles => line.text.clone(),
+                };
+
+                let mut line_el = div()
+                    .w_full()
+                    .min_w_0()
+                    .whitespace_normal()
+                    .when(line_align == TextAlignMode::Center, |d| d.text_center())
+                    .when(line_align == TextAlignMode::Right, |d| d.text_right())
+                    .text_size(px(font_px))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(Rgba {
+                        r: 1.0,
+                        g: 1.0,
+                        b: 1.0,
+                        a: final_alpha,
+                    })
+                    .child(primary_text);
+
+                if roman_mode == RomanizationMode::Subtitles {
+                    if let Some(tr) = line_tr {
+                        line_el = div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(line_el)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .whitespace_normal()
+                                    .when(line_align == TextAlignMode::Center, |d| d.text_center())
+                                    .when(line_align == TextAlignMode::Right, |d| d.text_right())
+                                    .text_size(px((font_px * 0.66).max(11.0)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(Rgba {
+                                        r: 1.0,
+                                        g: 1.0,
+                                        b: 1.0,
+                                        a: (final_alpha * 0.78).min(0.65),
+                                    })
+                                    .child(tr.to_string()),
+                            );
+                    }
+                }
+
+                list = list.child(line_el);
             }
         }
 
@@ -2280,6 +2414,7 @@ fn expand_for_wrapping(syllables: &[SyllableProgress]) -> Vec<Vec<SyllableProgre
             let is_last = idx + 1 == words.len();
             flat.push(SyllableProgress {
                 text: (*word).to_string(),
+                transliterated_text: None,
                 progress: word_progress,
                 is_part_of_word: if is_last { syl.is_part_of_word } else { false },
             });
@@ -2301,6 +2436,62 @@ fn expand_for_wrapping(syllables: &[SyllableProgress]) -> Vec<Vec<SyllableProgre
     }
 
     groups
+}
+
+fn romanized_syllables_for_display(
+    syllables: &[SyllableProgress],
+    line_translit: Option<&str>,
+) -> Option<Vec<SyllableProgress>> {
+    let has_syl_translit = syllables
+        .iter()
+        .any(|s| s.transliterated_text.as_deref().is_some_and(|t| !t.trim().is_empty()));
+
+    if has_syl_translit {
+        let mut out: Vec<SyllableProgress> = Vec::with_capacity(syllables.len());
+        for syl in syllables {
+            let raw = syl.transliterated_text.as_deref().unwrap_or(&syl.text);
+            let ends_word = raw.ends_with(char::is_whitespace);
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                if ends_word {
+                    if let Some(last) = out.last_mut() {
+                        last.is_part_of_word = false;
+                    }
+                }
+                continue;
+            }
+            out.push(SyllableProgress {
+                text: trimmed.to_string(),
+                transliterated_text: None,
+                progress: syl.progress,
+                is_part_of_word: if ends_word { false } else { syl.is_part_of_word },
+            });
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+
+    let tr = line_translit.map(str::trim).filter(|s| !s.is_empty())?;
+    let total_weight: usize = syllables
+        .iter()
+        .map(|s| s.text.chars().count().max(1))
+        .sum::<usize>()
+        .max(1);
+    let weighted_sum: f64 = syllables
+        .iter()
+        .map(|s| s.progress.clamp(0.0, 1.0) * (s.text.chars().count().max(1) as f64))
+        .sum();
+    let progress = if syllables.is_empty() {
+        0.0
+    } else {
+        (weighted_sum / total_weight as f64).clamp(0.0, 1.0)
+    };
+
+    Some(vec![SyllableProgress {
+        text: tr.to_string(),
+        transliterated_text: None,
+        progress,
+        is_part_of_word: false,
+    }])
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2421,6 +2612,7 @@ mod tests {
     fn expands_line_mode_into_wrappable_words_with_proportional_progress() {
         let line = vec![SyllableProgress {
             text: "Deep scars hunger".to_string(),
+            transliterated_text: None,
             progress: 0.5,
             is_part_of_word: false,
         }];
@@ -2439,16 +2631,19 @@ mod tests {
         let syls = vec![
             SyllableProgress {
                 text: "Hel".to_string(),
+                transliterated_text: None,
                 progress: 1.0,
                 is_part_of_word: true,
             },
             SyllableProgress {
                 text: "lo".to_string(),
+                transliterated_text: None,
                 progress: 0.4,
                 is_part_of_word: false,
             },
             SyllableProgress {
                 text: "world".to_string(),
+                transliterated_text: None,
                 progress: 0.0,
                 is_part_of_word: false,
             },
@@ -2460,5 +2655,57 @@ mod tests {
         assert_eq!(groups[0][1].text, "lo");
         assert_eq!(groups[1].len(), 1);
         assert_eq!(groups[1][0].text, "world");
+    }
+
+    #[test]
+    fn romanized_syllables_split_word_boundaries_and_fall_back_to_line() {
+        let jp_syls = vec![
+            SyllableProgress {
+                text: "夜".into(),
+                transliterated_text: Some("yoru ".into()),
+                progress: 1.0,
+                is_part_of_word: true,
+            },
+            SyllableProgress {
+                text: "駆".into(),
+                transliterated_text: Some("ka".into()),
+                progress: 0.5,
+                is_part_of_word: true,
+            },
+            SyllableProgress {
+                text: "ける".into(),
+                transliterated_text: Some("keru".into()),
+                progress: 0.0,
+                is_part_of_word: false,
+            },
+        ];
+        let rom = romanized_syllables_for_display(&jp_syls, Some("yoru kakeru"))
+            .expect("per-syllable romaji");
+        assert_eq!(rom[0].text, "yoru");
+        assert!(!rom[0].is_part_of_word);
+        assert_eq!(rom[1].text, "ka");
+        assert!(rom[1].is_part_of_word);
+        assert_eq!(rom[2].text, "keru");
+        assert!(!rom[2].is_part_of_word);
+
+        let line_only = vec![
+            SyllableProgress {
+                text: "夜".into(),
+                transliterated_text: None,
+                progress: 1.0,
+                is_part_of_word: true,
+            },
+            SyllableProgress {
+                text: "に".into(),
+                transliterated_text: None,
+                progress: 0.0,
+                is_part_of_word: false,
+            },
+        ];
+        let fallback =
+            romanized_syllables_for_display(&line_only, Some("yoru ni")).expect("line fallback");
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].text, "yoru ni");
+        assert!((fallback[0].progress - 0.5).abs() < 1e-6);
     }
 }

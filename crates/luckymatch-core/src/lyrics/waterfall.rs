@@ -11,6 +11,7 @@ use crate::lyrics::model::{
     extract_spicy_duration_ms, LyricsDocument, LyricsKind, LyricsResult, LyricsSource,
 };
 use crate::lyrics::normalize::{clean_title, primary_artist};
+use crate::lyrics::romanize::populate_romanization;
 use crate::lyrics::ttml::{parse_ttml, parse_ttml_duration_ms};
 use crate::lyrics::yrc::parse_yrc;
 
@@ -151,25 +152,25 @@ async fn fetch_lyrics_for_provider_with_endpoints(
     source: LyricsSource,
     endpoints: &WaterfallEndpoints,
 ) -> Option<LyricsResult> {
-    match source {
+    let mut res = match source {
         LyricsSource::Custom => {
             let custom_dir = config.custom_lyrics_dir.as_deref()?;
             let doc = check_custom_lyrics(custom_dir, query)?;
-            Some(LyricsResult {
+            LyricsResult {
                 document: doc,
                 source: LyricsSource::Custom,
                 duration_ms: None,
-            })
+            }
         }
         LyricsSource::Cache => {
             let cache_dir = config.cache_dir.as_deref()?;
             let key = cache_key_for_query(query);
             let doc = load_cache(cache_dir, &key)?;
-            Some(LyricsResult {
+            LyricsResult {
                 document: doc,
                 source: LyricsSource::Cache,
                 duration_ms: None,
-            })
+            }
         }
         LyricsSource::SpicyLyrics => {
             let api_key = config
@@ -184,11 +185,11 @@ async fn fetch_lyrics_for_provider_with_endpoints(
             let (doc, duration_ms) =
                 fetch_from_spicy_lyrics_with_alternates(client, endpoints, &spotify_ids, api_key)
                     .await?;
-            Some(LyricsResult {
+            LyricsResult {
                 document: doc,
                 source: LyricsSource::SpicyLyrics,
                 duration_ms,
-            })
+            }
         }
         LyricsSource::Amll => {
             let spotify_ids = candidate_spotify_ids(query);
@@ -197,29 +198,31 @@ async fn fetch_lyrics_for_provider_with_endpoints(
             }
             let (doc, duration_ms) =
                 fetch_from_amll_with_alternates(client, endpoints, &spotify_ids).await?;
-            Some(LyricsResult {
+            LyricsResult {
                 document: doc,
                 source: LyricsSource::Amll,
                 duration_ms,
-            })
+            }
         }
         LyricsSource::NetEase => {
             let (doc, duration_ms) = fetch_from_netease(client, endpoints, query).await?;
-            Some(LyricsResult {
+            LyricsResult {
                 document: doc,
                 source: LyricsSource::NetEase,
                 duration_ms,
-            })
+            }
         }
         LyricsSource::LrcLib => {
             let (doc, duration_ms) = fetch_from_lrclib(client, endpoints, query).await?;
-            Some(LyricsResult {
+            LyricsResult {
                 document: doc,
                 source: LyricsSource::LrcLib,
                 duration_ms,
-            })
+            }
         }
-    }
+    };
+    populate_romanization(&mut res.document);
+    Some(res)
 }
 
 fn candidate_spotify_ids(query: &LyricsQuery) -> Vec<String> {
@@ -263,7 +266,8 @@ async fn run_waterfall_with_endpoints(
 ) {
     // 1. Custom local overrides
     if let Some(custom_dir) = &config.custom_lyrics_dir {
-        if let Some(doc) = check_custom_lyrics(custom_dir, &query) {
+        if let Some(mut doc) = check_custom_lyrics(custom_dir, &query) {
+            populate_romanization(&mut doc);
             let _ = tx.send(LyricsResult {
                 document: doc,
                 source: LyricsSource::Custom,
@@ -278,7 +282,8 @@ async fn run_waterfall_with_endpoints(
 
     // 2. Local disk cache
     if let Some(cache_dir) = &config.cache_dir {
-        if let Some(cached) = load_cache(cache_dir, &cache_key) {
+        if let Some(mut cached) = load_cache(cache_dir, &cache_key) {
+            populate_romanization(&mut cached);
             let res = LyricsResult {
                 document: cached,
                 source: LyricsSource::Cache,
@@ -320,7 +325,8 @@ async fn run_waterfall_with_endpoints(
         tokio::select! {
             res = handle => {
                 spicy_handle = None;
-                if let Ok(Some((doc, duration_ms))) = res {
+                if let Ok(Some((mut doc, duration_ms))) = res {
+                    populate_romanization(&mut doc);
                     let result = LyricsResult {
                         document: doc,
                         source: LyricsSource::SpicyLyrics,
@@ -348,9 +354,10 @@ async fn run_waterfall_with_endpoints(
 
     // 4. AMLL TTML DB (tries primary + alternate Spotify IDs)
     if !spotify_ids.is_empty() {
-        if let Some((doc, duration_ms)) =
+        if let Some((mut doc, duration_ms)) =
             fetch_from_amll_with_alternates(&client, &endpoints, &spotify_ids).await
         {
+            populate_romanization(&mut doc);
             let result = LyricsResult {
                 document: doc,
                 source: LyricsSource::Amll,
@@ -374,7 +381,8 @@ async fn run_waterfall_with_endpoints(
     }
 
     // 5. NetEase Cloud Music (YRC syllable or LRC line) — never cancels pending Spicy Lyrics!
-    if let Some((doc, duration_ms)) = fetch_from_netease(&client, &endpoints, &query).await {
+    if let Some((mut doc, duration_ms)) = fetch_from_netease(&client, &endpoints, &query).await {
+        populate_romanization(&mut doc);
         let result = LyricsResult {
             document: doc,
             source: LyricsSource::NetEase,
@@ -398,7 +406,8 @@ async fn run_waterfall_with_endpoints(
 
     // 6. LRCLIB fallback (only if nothing better has arrived yet)
     if best_score == 0 {
-        if let Some((doc, duration_ms)) = fetch_from_lrclib(&client, &endpoints, &query).await {
+        if let Some((mut doc, duration_ms)) = fetch_from_lrclib(&client, &endpoints, &query).await {
+            populate_romanization(&mut doc);
             let result = LyricsResult {
                 document: doc,
                 source: LyricsSource::LrcLib,
@@ -422,7 +431,8 @@ async fn run_waterfall_with_endpoints(
     // (or populate the provider map when emit_all_discovered is true).
     if best_score < 90 || emit_all_discovered {
         if let Some(handle) = spicy_handle {
-            if let Ok(Some((doc, duration_ms))) = handle.await {
+            if let Ok(Some((mut doc, duration_ms))) = handle.await {
+                populate_romanization(&mut doc);
                 let result = LyricsResult {
                     document: doc,
                     source: LyricsSource::SpicyLyrics,

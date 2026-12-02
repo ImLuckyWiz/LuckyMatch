@@ -120,6 +120,8 @@ impl PlaybackClock {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyllableProgress {
     pub text: String,
+    #[serde(default)]
+    pub transliterated_text: Option<String>,
     pub progress: f64,
     pub is_part_of_word: bool,
 }
@@ -350,6 +352,7 @@ fn track_progress(track: &VocalTrack, pos_sec: f64) -> Vec<SyllableProgress> {
             let progress = ((pos_sec - s.start_time) / dur).clamp(0.0, 1.0);
             SyllableProgress {
                 text: s.text.clone(),
+                transliterated_text: s.transliterated_text.clone(),
                 progress,
                 is_part_of_word: s.is_part_of_word,
             }
