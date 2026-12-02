@@ -14,9 +14,10 @@ use tokio::sync::mpsc;
 pub use config::LuckyMatchConfig;
 pub use error::CoreError;
 pub use lyrics::{
-    fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_streaming, fetch_lyrics_streaming_all,
-    populate_romanization, romanize_line, LyricsDocument, LyricsKind, LyricsLine, LyricsQuery,
-    LyricsResult, LyricsSource, Syllable, VocalTrack,
+    fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_fresh, fetch_lyrics_streaming,
+    fetch_lyrics_streaming_all, fetch_lyrics_streaming_all_fresh, fetch_lyrics_streaming_fresh,
+    populate_romanization, refresh_lyrics_for_provider, romanize_line, LyricsDocument, LyricsKind,
+    LyricsLine, LyricsQuery, LyricsResult, LyricsSource, Syllable, VocalTrack,
 };
 pub use metadata::{SpotifyResolver, SpotifyTrackInfo};
 pub use recognition::{recognize_pcm_16khz, RecognitionMatch};
@@ -228,9 +229,22 @@ impl LuckyMatchEngine {
         fetch_lyrics_streaming_all(self.client.clone(), self.config.clone(), query)
     }
 
+    /// Stream every non-empty live lyrics candidate bypassing the local disk cache.
+    pub fn fetch_lyrics_streaming_all_fresh(
+        &self,
+        query: LyricsQuery,
+    ) -> mpsc::UnboundedReceiver<LyricsResult> {
+        fetch_lyrics_streaming_all_fresh(self.client.clone(), self.config.clone(), query)
+    }
+
     /// Fetch the best available lyrics document from the 6-tier waterfall.
     pub async fn fetch_lyrics(&self, query: &LyricsQuery) -> Option<LyricsResult> {
         fetch_lyrics(&self.client, &self.config, query).await
+    }
+
+    /// Fetch the best available live lyrics document bypassing the local disk cache (and updating cache).
+    pub async fn fetch_lyrics_fresh(&self, query: &LyricsQuery) -> Option<LyricsResult> {
+        fetch_lyrics_fresh(&self.client, &self.config, query).await
     }
 
     /// Fetch lyrics directly from a specific provider, bypassing `best_score` short-circuits
@@ -242,5 +256,14 @@ impl LuckyMatchEngine {
         source: LyricsSource,
     ) -> Option<LyricsResult> {
         fetch_lyrics_for_provider(&self.client, &self.config, query, source).await
+    }
+
+    /// Force-fetch lyrics from a specific provider live and update the local disk cache.
+    pub async fn refresh_lyrics_for_provider(
+        &self,
+        query: &LyricsQuery,
+        source: LyricsSource,
+    ) -> Option<LyricsResult> {
+        refresh_lyrics_for_provider(&self.client, &self.config, query, source).await
     }
 }

@@ -12,6 +12,7 @@ pub use model::{
 };
 pub use romanize::{populate_romanization, romanize_line};
 pub use waterfall::{
-    fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_streaming, fetch_lyrics_streaming_all,
-    LyricsQuery,
+    fetch_lyrics, fetch_lyrics_for_provider, fetch_lyrics_fresh, fetch_lyrics_streaming,
+    fetch_lyrics_streaming_all, fetch_lyrics_streaming_all_fresh, fetch_lyrics_streaming_fresh,
+    refresh_lyrics_for_provider, LyricsQuery,
 };

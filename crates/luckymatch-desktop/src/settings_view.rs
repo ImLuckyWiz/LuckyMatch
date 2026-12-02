@@ -1282,6 +1282,29 @@ impl LuckyMatchView {
                                     )
                                     .into_any_element()
                                 }
+                                UpdateState::Checking => div()
+                                    .px_2p5()
+                                    .py(px(4.0))
+                                    .rounded_md()
+                                    .bg(rgba(0xffffff0e))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff18))
+                                    .text_xs()
+                                    .text_color(rgba(0xffffff77))
+                                    .child("Checking…")
+                                    .into_any_element(),
+                                UpdateState::Downloading { .. }
+                                | UpdateState::Launching { .. } => div()
+                                    .px_2p5()
+                                    .py(px(4.0))
+                                    .rounded_md()
+                                    .bg(rgba(0xffffff0e))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff18))
+                                    .text_xs()
+                                    .text_color(rgba(0xffffff77))
+                                    .child("Working…")
+                                    .into_any_element(),
                                 _ => pill_button(
                                     "settings-check-updates",
                                     "Check for Updates",

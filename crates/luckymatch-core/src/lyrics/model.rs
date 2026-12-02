@@ -58,6 +58,8 @@ pub struct LyricsResult {
     pub source: LyricsSource,
     #[serde(default)]
     pub duration_ms: Option<u64>,
+    #[serde(default)]
+    pub from_cache: bool,
 }
 
 impl LyricsResult {
@@ -485,6 +487,7 @@ mod tests {
             },
             source,
             duration_ms: None,
+            from_cache: false,
         };
         let spicy = make(LyricsKind::Syllable, LyricsSource::SpicyLyrics);
         let amll = make(LyricsKind::Syllable, LyricsSource::Amll);

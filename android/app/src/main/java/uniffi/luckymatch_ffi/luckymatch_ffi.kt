@@ -694,6 +694,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_recognize_pcm_i16(
     ): Int
+    external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_refresh_lyrics(
+    ): Int
+    external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_refresh_lyrics_from_source(
+    ): Int
     external fun uniffi_luckymatch_ffi_checksum_constructor_luckymatchclient_new(
     ): Int
     external fun ffi_luckymatch_ffi_uniffi_contract_version(
@@ -733,6 +737,10 @@ internal object UniffiLib {
     external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_parse_lyrics(`ptr`: Long,`format`: RustBuffer.ByValue,`content`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_recognize_pcm_i16(`ptr`: Long,`samples`: RustBuffer.ByValue,`sampleRate`: Int,`channels`: Short,
+    ): Long
+    external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_refresh_lyrics(`ptr`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`spotifyTrackId`: RustBuffer.ByValue,`alternateSpotifyIds`: RustBuffer.ByValue,`isrc`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_refresh_lyrics_from_source(`ptr`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`spotifyTrackId`: RustBuffer.ByValue,`alternateSpotifyIds`: RustBuffer.ByValue,`isrc`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,`source`: RustBuffer.ByValue,
     ): Long
     external fun ffi_luckymatch_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
@@ -869,6 +877,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_recognize_pcm_i16() and 0xFFFF) != 37791) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_refresh_lyrics() and 0xFFFF) != 50637) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_refresh_lyrics_from_source() and 0xFFFF) != 18577) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_luckymatch_ffi_checksum_constructor_luckymatchclient_new() and 0xFFFF) != 64538) {
@@ -1387,6 +1401,10 @@ public interface LuckyMatchClientInterface {
      */
     suspend fun `recognizePcmI16`(`samples`: List<kotlin.Short>, `sampleRate`: kotlin.UInt, `channels`: kotlin.UShort): FfiRecognizedTrack?
     
+    suspend fun `refreshLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?): FfiLyricsResult?
+    
+    suspend fun `refreshLyricsFromSource`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?, `source`: FfiLyricsSource): FfiLyricsResult?
+    
     companion object
 }
 
@@ -1629,6 +1647,59 @@ open class LuckyMatchClient: Disposable, AutoCloseable, LuckyMatchClientInterfac
         { FfiConverterOptionalTypeFfiRecognizedTrack.lift(it) },
         // Error FFI converter
         FfiException.ErrorHandler,
+    )
+    }
+
+    
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `refreshLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?) : FfiLyricsResult? {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_luckymatch_ffi_fn_method_luckymatchclient_refresh_lyrics(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`artist`),
+        FfiConverterOptionalString.lower(`spotifyTrackId`),
+        FfiConverterSequenceString.lower(`alternateSpotifyIds`),
+        FfiConverterOptionalString.lower(`isrc`),
+        FfiConverterOptionalULong.lower(`durationMs`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_luckymatch_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterOptionalTypeFfiLyricsResult.lift(it) },
+        // Error FFI converter
+        UniffiNullRustCallStatusErrorHandler,
+    )
+    }
+
+    
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `refreshLyricsFromSource`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?, `source`: FfiLyricsSource) : FfiLyricsResult? {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_luckymatch_ffi_fn_method_luckymatchclient_refresh_lyrics_from_source(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`title`),
+        FfiConverterString.lower(`artist`),
+        FfiConverterOptionalString.lower(`spotifyTrackId`),
+        FfiConverterSequenceString.lower(`alternateSpotifyIds`),
+        FfiConverterOptionalString.lower(`isrc`),
+        FfiConverterOptionalULong.lower(`durationMs`),
+        FfiConverterTypeFfiLyricsSource.lower(`source`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_luckymatch_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_luckymatch_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterOptionalTypeFfiLyricsResult.lift(it) },
+        // Error FFI converter
+        UniffiNullRustCallStatusErrorHandler,
     )
     }
 
@@ -1941,6 +2012,8 @@ data class FfiLyricsResult (
     var `document`: FfiLyricsDocument
     , 
     var `source`: FfiLyricsSource
+    , 
+    var `fromCache`: kotlin.Boolean
     
 ){
     
@@ -1959,17 +2032,20 @@ public object FfiConverterTypeFfiLyricsResult: FfiConverterRustBuffer<FfiLyricsR
         return FfiLyricsResult(
             FfiConverterTypeFfiLyricsDocument.read(buf),
             FfiConverterTypeFfiLyricsSource.read(buf),
+            FfiConverterBoolean.read(buf),
         )
     }
 
     override fun allocationSize(value: FfiLyricsResult) = (
             FfiConverterTypeFfiLyricsDocument.allocationSize(value.`document`) +
-            FfiConverterTypeFfiLyricsSource.allocationSize(value.`source`)
+            FfiConverterTypeFfiLyricsSource.allocationSize(value.`source`) +
+            FfiConverterBoolean.allocationSize(value.`fromCache`)
     )
 
     override fun write(value: FfiLyricsResult, buf: ByteBuffer) {
             FfiConverterTypeFfiLyricsDocument.write(value.`document`, buf)
             FfiConverterTypeFfiLyricsSource.write(value.`source`, buf)
+            FfiConverterBoolean.write(value.`fromCache`, buf)
     }
 }
 

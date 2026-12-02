@@ -30,7 +30,7 @@ This document outlines the planned changes across `luckymatch-core`, `luckymatch
 - **File:** [crates/luckymatch-core/src/lyrics/cache.rs](file:///d:/Lucky/Coding/LuckyMatch/crates/luckymatch-core/src/lyrics/cache.rs#L89-L111)
 - Update `save_cache(cache_dir: &Path, key: &str, doc: &LyricsDocument, source: LyricsSource)`:
   - Add a `"Source"` string field to the serialized JSON (e.g. `"SpicyLyrics"`, `"Amll"`, `"NetEase"`, `"LrcLib"`).
-  - Keep `LyricsDocument::to_cache_json()` / `from_spicy_or_cache_json()` compatible with `LuckySpotifyQueue` and Spicy Lyrics API `Body` JSON.
+  - Keep `LyricsDocument::to_cache_json()` / `from_spicy_or_cache_json()` compatible with `LuckySpotifyQueue` and Spicy Lyrics API `Body` JSON, preserving `"TransliteratedText"` (added in `v0.3.0` romanization) alongside `"Type"`, `"SongWriters"`, `"Content"`, and `"Source"`.
 - Update `load_cache(cache_dir: &Path, key: &str) -> Option<(LyricsDocument, LyricsSource)>`:
   - Read the optional `"Source"` string from the JSON and map it back to `LyricsSource` (`SpicyLyrics`, `Amll`, `NetEase`, `LrcLib`).
   - If `"Source"` is missing (legacy cache file), fall back to `LyricsSource::Cache`.
@@ -39,9 +39,9 @@ This document outlines the planned changes across `luckymatch-core`, `luckymatch
 ### 2.3 Cache-Bypassing Waterfall & Provider Refresh
 - **Files:** [crates/luckymatch-core/src/lyrics/waterfall.rs](file:///d:/Lucky/Coding/LuckyMatch/crates/luckymatch-core/src/lyrics/waterfall.rs), [crates/luckymatch-core/src/lib.rs](file:///d:/Lucky/Coding/LuckyMatch/crates/luckymatch-core/src/lib.rs)
 - Add a `bypass_cache: bool` option (or dedicated `fetch_lyrics_streaming_fresh` / `refresh_lyrics` helpers):
-  - When `bypass_cache` is `true`, skip Step 2 (`load_cache`) in `run_waterfall_with_endpoints()` so providers are queried live and `save_cache()` overwrites the cache file with the fresh result (`from_cache: false`).
+  - When `bypass_cache` is `true`, skip Step 2 (`load_cache`) in `run_waterfall_with_endpoints()` so providers are queried live, `populate_romanization(&mut doc)` runs on the fresh document, and `save_cache()` overwrites the cache file with the fresh result (`from_cache: false`).
 - Update `fetch_lyrics_for_provider` (or add `save_to_cache: bool` / `refresh_lyrics_for_provider`):
-  - When refreshing a specific provider directly (or fetching a provider on demand), optionally write the fetched result to `cache_dir` with its `LyricsSource` so subsequent plays load the refreshed version from cache.
+  - When refreshing a specific provider directly (or fetching a provider on demand), run `populate_romanization(&mut doc)` and optionally write the fetched result to `cache_dir` with its `LyricsSource` so subsequent plays load the refreshed (and romanized) version from cache.
 
 ---
 
@@ -57,7 +57,7 @@ This document outlines the planned changes across `luckymatch-core`, `luckymatch
 - Emit a refreshing state (e.g. `BackendEvent::LyricsRefreshing(bool)` or `LyricsProviderFetching`) so the UI can show a loading indicator while refreshing.
 
 ### 3.2 UI (`crates/luckymatch-desktop/src/app_view.rs`)
-- **Header Source Pill (`render_header` / `source_pill_label`):**
+- **Header Source Pill (`source_pill_label` at `#L1268`, `render_header` at `#L1278`):**
   - Display the real provider first: e.g. `Spicy Lyrics • Syllable ▾` (falling back to `Cache • Syllable ▾` only for legacy cache files without `"Source"`).
   - When `lyrics.from_cache` is `true`, render a subtle, compact `"Cached"` badge/tag right next to the provider pill (e.g. muted pill `Cached`). Once refreshed, `from_cache` becomes `false` and the `"Cached"` badge disappears.
 - **Provider Selector Menu:**
@@ -80,8 +80,8 @@ This document outlines the planned changes across `luckymatch-core`, `luckymatch
 - **File:** [LuckyMatchViewModel.kt](file:///d:/Lucky/Coding/LuckyMatch/android/app/src/main/java/com/luckymatch/app/ui/LuckyMatchViewModel.kt)
   - Because `fetched.source` from cache is now the real `FfiLyricsSource` (e.g. `SPICY_LYRICS`), `cachedLyricsBySource` automatically maps it to `SPICY_LYRICS` and avoids redundant fetches when `Spicy Lyrics` is tapped.
   - Add `refreshLyrics()` on `LuckyMatchViewModel`:
-    - Uses `selectedLyricsSource` if pinned (calling `refreshLyricsFromSource`), or `refreshLyrics` if in `Auto (Best)` mode.
-    - Updates `lyrics`, `cachedLyricsBySource`, `syncSnapshot`, and `lyricsCacheCount`.
+    - Uses `selectedLyricsSource` if pinned (calling `refreshLyricsFromSource`), or `refreshLyrics` if in `Auto (Best)` mode (also marking `hasFetchedAutoWaterfall = true`).
+    - Updates `lyrics`, `cachedLyricsBySource` (replacing the previous entry for that `source`), `syncSnapshot` via `evaluateDoc(chosen.document, latestPos, cur.settings)` (using `evaluateSyncWithConfig` / `FfiGapConfig` from `v0.2.0`), and `lyricsCacheCount`.
 - **File:** [KaraokeScreen.kt](file:///d:/Lucky/Coding/LuckyMatch/android/app/src/main/java/com/luckymatch/app/ui/KaraokeScreen.kt)
   - In `TrackHeader`:
     - Show the real provider in the pill (`Spicy Lyrics • Syllable`).
@@ -92,12 +92,24 @@ This document outlines the planned changes across `luckymatch-core`, `luckymatch
 
 ## 5. CLI Changes (`crates/luckymatch-cli`)
 
-- **File:** [crates/luckymatch-cli/src/karaoke.rs](file:///d:/Lucky/Coding/LuckyMatch/crates/luckymatch-cli/src/karaoke.rs#L285-L294)
+- **File:** [crates/luckymatch-cli/src/karaoke.rs](file:///d:/Lucky/Coding/LuckyMatch/crates/luckymatch-cli/src/karaoke.rs#L161) (`source_name` at `#L413`)
 - Display `source_name(result.source)` with a `" (Cached)"` suffix when `result.from_cache` is `true`.
 
 ---
 
-## 6. Verification Plan
+## 6. Manual Update Check in Settings (Status & Polish)
+
+Both **Desktop** and **Android** already have a manual `"Check for Updates"` button wired to GitHub Releases (`luckymatch_core::updater::check_latest_release`):
+
+- **Desktop ([crates/luckymatch-desktop/src/settings_view.rs](file:///d:/Lucky/Coding/LuckyMatch/crates/luckymatch-desktop/src/settings_view.rs#L1264-L1298)):**
+  - Located in **Settings → General → Storage & Updates** (`settings-check-updates` button, calling `this.check_for_updates()` → `BackendCommand::CheckForUpdates { manual: true }`).
+  - **Optional polish:** Disable / show `"Checking…"` state on the button while `UpdateState::Checking` is active, and allow re-checking when `UpdateState::UpToDate` or `UpdateState::Error`.
+- **Android ([android/app/src/main/java/com/luckymatch/app/ui/SettingsScreen.kt](file:///d:/Lucky/Coding/LuckyMatch/android/app/src/main/java/com/luckymatch/app/ui/SettingsScreen.kt#L924)):**
+  - Located in **Settings → General / Updates** (`OutlinedButton(onClick = onCheckForUpdates)` → `viewModel.checkForUpdates(manual = true)`).
+
+---
+
+## 7. Verification Plan
 
 1. **Unit Tests (`luckymatch-core`):**
    - `save_cache` + `load_cache` round-trip preserves `LyricsSource` (e.g. `SpicyLyrics`, `Amll`, `NetEase`, `LrcLib`).

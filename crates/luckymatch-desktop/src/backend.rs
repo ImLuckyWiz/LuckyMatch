@@ -74,6 +74,7 @@ pub enum BackendCommand {
     DeferMidSongReverify,
     SelectLyricsProvider(Option<LyricsSource>),
     SetPreferredProvider(Option<LyricsSource>),
+    RefreshLyrics { source: Option<LyricsSource> },
     ReloadConfig(LuckyMatchConfig),
     ClearLyricsCache,
     CheckForUpdates { manual: bool },
@@ -93,6 +94,7 @@ pub enum BackendEvent {
         result: LyricsResult,
         force_replace: bool,
     },
+    LyricsRefreshing(bool),
     LyricsProvidersUpdated(Vec<(LyricsSource, LyricsKind)>),
     LyricsProviderUnavailable(LyricsSource),
     ConfigLoaded(LuckyMatchConfig),
@@ -535,6 +537,162 @@ impl<'a> WorkerState<'a> {
         }));
     }
 
+    fn refresh_lyrics(&mut self, source: Option<LyricsSource>) {
+        if let Some(h) = self.lyrics_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.provider_fetch_task.take() {
+            h.abort();
+        }
+
+        let (gen, query_opt, preferred) = {
+            let Ok(store) = self.lyrics_store.lock() else {
+                return;
+            };
+            (store.generation, store.query.clone(), store.preferred_provider)
+        };
+
+        let Some(query) = query_opt else {
+            return;
+        };
+
+        let _ = self.event_tx.send(BackendEvent::LyricsRefreshing(true));
+
+        let engine = self.engine.clone();
+        let store_arc = self.lyrics_store.clone();
+        let tx = self.event_tx.clone();
+        let cache_dir_for_count = self.engine.config().cache_dir.clone();
+        let custom_dir_for_count = self.engine.config().custom_lyrics_dir.clone();
+
+        if let Some(src) = source {
+            self.provider_fetch_task = Some(tokio::spawn(async move {
+                match engine.refresh_lyrics_for_provider(&query, src).await {
+                    Some(res) => {
+                        let mut should_emit_lyrics = false;
+                        let providers_snapshot = {
+                            let Ok(mut store) = store_arc.lock() else {
+                                return;
+                            };
+                            if store.generation != gen {
+                                return;
+                            }
+                            store.available.remove(&LyricsSource::Cache);
+                            store.available.insert(res.source, res.clone());
+                            if store.pinned_provider == Some(src) || store.pinned_provider.is_none()
+                            {
+                                store.active_source = Some(res.source);
+                                store.active_score = res.quality_score();
+                                should_emit_lyrics = true;
+                            }
+                            snapshot_providers(&store.available)
+                        };
+                        let _ = tx.send(BackendEvent::LyricsProvidersUpdated(providers_snapshot));
+                        if should_emit_lyrics {
+                            let _ = tx.send(BackendEvent::LyricsUpdated {
+                                result: res,
+                                force_replace: true,
+                            });
+                        }
+                        let count = count_cache_json_files(cache_dir_for_count.as_deref());
+                        let _ = tx.send(BackendEvent::CacheStatus {
+                            count,
+                            cache_dir: cache_dir_for_count,
+                            custom_dir: custom_dir_for_count,
+                        });
+                    }
+                    None => {
+                        let is_same_gen = store_arc
+                            .lock()
+                            .map(|s| s.generation == gen)
+                            .unwrap_or(false);
+                        if is_same_gen {
+                            let _ = tx.send(BackendEvent::LyricsProviderUnavailable(src));
+                        }
+                    }
+                }
+                let is_same_gen = store_arc
+                    .lock()
+                    .map(|s| s.generation == gen)
+                    .unwrap_or(false);
+                if is_same_gen {
+                    let _ = tx.send(BackendEvent::LyricsRefreshing(false));
+                }
+            }));
+            return;
+        }
+
+        let mut rx = engine.fetch_lyrics_streaming_all_fresh(query.clone());
+        self.lyrics_task = Some(tokio::spawn(async move {
+            let mut pref_handle = preferred.map(|pref_src| {
+                let eng = engine.clone();
+                let q = query.clone();
+                tokio::spawn(async move {
+                    let res = eng.refresh_lyrics_for_provider(&q, pref_src).await;
+                    (pref_src, res)
+                })
+            });
+
+            let mut refresh_state = RefreshWaterfallState::default();
+            let mut stream_closed = false;
+            loop {
+                if stream_closed && pref_handle.is_none() {
+                    break;
+                }
+
+                if let Some(ref mut ph) = pref_handle {
+                    if !stream_closed {
+                        tokio::select! {
+                            pref_res = ph => {
+                                pref_handle = None;
+                                if let Ok((_pref_src, Some(res))) = pref_res {
+                                    process_refreshed_lyrics(&store_arc, &tx, gen, res, true, &mut refresh_state);
+                                }
+                            }
+                            maybe_res = rx.recv() => {
+                                match maybe_res {
+                                    Some(res) => process_refreshed_lyrics(&store_arc, &tx, gen, res, false, &mut refresh_state),
+                                    None => stream_closed = true,
+                                }
+                            }
+                        }
+                    } else {
+                        let pref_res = ph.await;
+                        pref_handle = None;
+                        if let Ok((_pref_src, Some(res))) = pref_res {
+                            process_refreshed_lyrics(&store_arc, &tx, gen, res, true, &mut refresh_state);
+                        }
+                    }
+                } else if !stream_closed {
+                    match rx.recv().await {
+                        Some(res) => process_refreshed_lyrics(
+                            &store_arc,
+                            &tx,
+                            gen,
+                            res,
+                            false,
+                            &mut refresh_state,
+                        ),
+                        None => stream_closed = true,
+                    }
+                }
+            }
+
+            let is_same_gen = store_arc
+                .lock()
+                .map(|s| s.generation == gen)
+                .unwrap_or(false);
+            if is_same_gen {
+                let count = count_cache_json_files(cache_dir_for_count.as_deref());
+                let _ = tx.send(BackendEvent::CacheStatus {
+                    count,
+                    cache_dir: cache_dir_for_count,
+                    custom_dir: custom_dir_for_count,
+                });
+                let _ = tx.send(BackendEvent::LyricsRefreshing(false));
+            }
+        }));
+    }
+
     /// Handle commands that do not interrupt or alter active audio capture flows.
     /// Returns `Some(cmd)` if the caller still needs to handle `cmd`.
     fn handle_non_capture_command(&mut self, cmd: BackendCommand) -> Option<BackendCommand> {
@@ -549,6 +707,10 @@ impl<'a> WorkerState<'a> {
             }
             BackendCommand::SetPreferredProvider(pref) => {
                 self.set_preferred_provider(pref);
+                None
+            }
+            BackendCommand::RefreshLyrics { source } => {
+                self.refresh_lyrics(source);
                 None
             }
             BackendCommand::ReloadConfig(cfg) => {
@@ -940,6 +1102,87 @@ fn process_incoming_lyrics(
         let _ = tx.send(BackendEvent::LyricsUpdated {
             result,
             force_replace,
+        });
+    }
+}
+
+#[derive(Default)]
+struct RefreshWaterfallState {
+    got_any_fresh: bool,
+    got_preferred_fresh: bool,
+    best_refresh_score: u8,
+}
+
+fn process_refreshed_lyrics(
+    store_arc: &Arc<Mutex<LyricsStore>>,
+    tx: &std_mpsc::Sender<BackendEvent>,
+    gen: u64,
+    res: LyricsResult,
+    is_preferred_direct: bool,
+    refresh_state: &mut RefreshWaterfallState,
+) {
+    let (providers_snapshot, emit_result) = {
+        let Ok(mut store) = store_arc.lock() else {
+            return;
+        };
+        if store.generation != gen {
+            return;
+        }
+
+        if !refresh_state.got_any_fresh {
+            store.available.remove(&LyricsSource::Cache);
+        }
+        store.available.insert(res.source, res.clone());
+        let snapshot = snapshot_providers(&store.available);
+
+        let score = res.quality_score();
+        let should_emit = if let Some(pin) = store.pinned_provider {
+            if res.source == pin {
+                store.active_source = Some(pin);
+                store.active_score = score;
+                refresh_state.got_any_fresh = true;
+                refresh_state.best_refresh_score = refresh_state.best_refresh_score.max(score);
+                true
+            } else {
+                false
+            }
+        } else if let Some(pref) = store.preferred_provider {
+            if res.source == pref || is_preferred_direct {
+                refresh_state.got_preferred_fresh = true;
+                refresh_state.got_any_fresh = true;
+                refresh_state.best_refresh_score = score;
+                store.active_source = Some(res.source);
+                store.active_score = score;
+                true
+            } else if !refresh_state.got_preferred_fresh
+                && (!refresh_state.got_any_fresh || score > refresh_state.best_refresh_score)
+            {
+                refresh_state.got_any_fresh = true;
+                refresh_state.best_refresh_score = score;
+                store.active_source = Some(res.source);
+                store.active_score = score;
+                true
+            } else {
+                false
+            }
+        } else if !refresh_state.got_any_fresh || score > refresh_state.best_refresh_score {
+            refresh_state.got_any_fresh = true;
+            refresh_state.best_refresh_score = score;
+            store.active_source = Some(res.source);
+            store.active_score = score;
+            true
+        } else {
+            false
+        };
+
+        (snapshot, should_emit.then_some(res))
+    };
+
+    let _ = tx.send(BackendEvent::LyricsProvidersUpdated(providers_snapshot));
+    if let Some(result) = emit_result {
+        let _ = tx.send(BackendEvent::LyricsUpdated {
+            result,
+            force_replace: true,
         });
     }
 }
@@ -2040,6 +2283,7 @@ mod tests {
             },
             source,
             duration_ms: None,
+            from_cache: false,
         }
     }
 
@@ -2151,6 +2395,48 @@ mod tests {
             vec![
                 (LyricsSource::NetEase, false),
                 (LyricsSource::SpicyLyrics, true),
+            ]
+        );
+    }
+
+    #[test]
+    fn cached_spicy_lyrics_populates_spicy_slot_and_refresh_replaces_with_live() {
+        let store = Arc::new(Mutex::new(LyricsStore {
+            generation: 1,
+            ..Default::default()
+        }));
+        let (tx, rx) = std_mpsc::channel();
+
+        let mut cached_spicy = dummy_result(LyricsSource::SpicyLyrics, LyricsKind::Syllable);
+        cached_spicy.from_cache = true;
+        process_incoming_lyrics(&store, &tx, 1, cached_spicy, false);
+
+        {
+            let guard = store.lock().unwrap();
+            assert!(guard.available.contains_key(&LyricsSource::SpicyLyrics));
+            assert!(!guard.available.contains_key(&LyricsSource::Cache));
+            assert_eq!(guard.active_source, Some(LyricsSource::SpicyLyrics));
+        }
+
+        let mut fresh_state = RefreshWaterfallState::default();
+        let fresh_spicy = dummy_result(LyricsSource::SpicyLyrics, LyricsKind::Syllable);
+        process_refreshed_lyrics(&store, &tx, 1, fresh_spicy, false, &mut fresh_state);
+
+        let mut events = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let BackendEvent::LyricsUpdated {
+                result,
+                force_replace,
+            } = ev
+            {
+                events.push((result.source, result.from_cache, force_replace));
+            }
+        }
+        assert_eq!(
+            events,
+            vec![
+                (LyricsSource::SpicyLyrics, true, false),
+                (LyricsSource::SpicyLyrics, false, true),
             ]
         );
     }

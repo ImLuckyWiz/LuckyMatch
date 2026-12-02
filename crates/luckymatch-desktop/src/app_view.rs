@@ -71,6 +71,7 @@ pub struct LuckyMatchView {
     provider_menu_open: bool,
     selected_provider: Option<LyricsSource>,
     fetching_provider: Option<LyricsSource>,
+    refreshing_lyrics: bool,
     available_providers: HashMap<LyricsSource, LyricsKind>,
     unavailable_providers: HashSet<LyricsSource>,
 
@@ -165,6 +166,7 @@ impl LuckyMatchView {
             provider_menu_open: false,
             selected_provider: None,
             fetching_provider: None,
+            refreshing_lyrics: false,
             available_providers: HashMap::new(),
             unavailable_providers: HashSet::new(),
             status: BackendStatus::Idle,
@@ -359,6 +361,20 @@ impl LuckyMatchView {
             .send(BackendCommand::SelectLyricsProvider(choice));
     }
 
+    fn refresh_lyrics(&mut self) {
+        if self.refreshing_lyrics || self.track.is_none() {
+            return;
+        }
+        self.provider_menu_open = false;
+        self.refreshing_lyrics = true;
+        let _ = self
+            .backend
+            .cmd_tx
+            .send(BackendCommand::RefreshLyrics {
+                source: self.selected_provider,
+            });
+    }
+
     fn drain_backend_events(&mut self) -> bool {
         let mut any = false;
         while let Ok(ev) = self.backend.event_rx.try_recv() {
@@ -438,6 +454,7 @@ impl LuckyMatchView {
                         self.provider_menu_open = false;
                         self.selected_provider = None;
                         self.fetching_provider = None;
+                        self.refreshing_lyrics = false;
                         self.available_providers.clear();
                         self.unavailable_providers.clear();
                         self.maybe_defer_mid_song_reverify();
@@ -476,6 +493,9 @@ impl LuckyMatchView {
                         self.selected_provider = None;
                     }
                     self.unavailable_providers.insert(src);
+                }
+                BackendEvent::LyricsRefreshing(flag) => {
+                    self.refreshing_lyrics = flag;
                 }
                 BackendEvent::ConfigLoaded(cfg) => {
                     self.spotify_client_id_input =
@@ -1266,6 +1286,9 @@ impl LuckyMatchView {
     }
 
     fn source_pill_label(&self) -> SharedString {
+        if self.refreshing_lyrics {
+            return "Refreshing lyrics… ▾".into();
+        }
         if let Some(fetching) = self.fetching_provider {
             return format!("Fetching {}… ▾", source_label(fetching)).into();
         }
@@ -1284,6 +1307,17 @@ impl LuckyMatchView {
         let artist = track.recognition.artist.clone();
         let album = track.recognition.album.clone();
         let source_pill = self.source_pill_label();
+        let is_cached_badge = self
+            .lyrics
+            .as_ref()
+            .is_some_and(|l| l.from_cache && l.source != LyricsSource::Cache);
+        let refresh_compact_label: SharedString = if self.refreshing_lyrics { "…" } else { "↻" }.into();
+        let refresh_full_label: SharedString = if self.refreshing_lyrics {
+            "Refreshing…"
+        } else {
+            "↻ Refresh"
+        }
+        .into();
 
         if self.compact_mode {
             let show_badges = !self.settings.hide_overlay_badges;
@@ -1342,6 +1376,42 @@ impl LuckyMatchView {
                                         cx.notify();
                                     }))
                                     .child(source_pill),
+                            )
+                            .when(is_cached_badge, |d| {
+                                d.child(
+                                    div()
+                                        .px_1p5()
+                                        .py(px(2.0))
+                                        .rounded_full()
+                                        .bg(rgba(0xffffff12))
+                                        .border_1()
+                                        .border_color(rgba(0xffffff20))
+                                        .text_xs()
+                                        .text_color(rgba(0xffffff99))
+                                        .whitespace_nowrap()
+                                        .child("Cached"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("overlay-refresh-lyrics")
+                                    .px_1p5()
+                                    .py(px(2.0))
+                                    .rounded_full()
+                                    .bg(rgba(0xffffff14))
+                                    .border_1()
+                                    .border_color(rgba(0xffffff24))
+                                    .when(!self.refreshing_lyrics, |d| {
+                                        d.hover(|s| s.bg(rgba(0xffffff28))).cursor_pointer()
+                                    })
+                                    .text_xs()
+                                    .text_color(rgba(0xffffffcc))
+                                    .whitespace_nowrap()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_lyrics();
+                                        cx.notify();
+                                    }))
+                                    .child(refresh_compact_label),
                             )
                         })
                         .child(
@@ -1431,6 +1501,45 @@ impl LuckyMatchView {
                                                 cx.notify();
                                             }))
                                             .child(source_pill),
+                                    )
+                                    .when(is_cached_badge, |d| {
+                                        d.child(
+                                            div()
+                                                .px_2()
+                                                .py(px(2.5))
+                                                .rounded_full()
+                                                .bg(rgba(0xffffff12))
+                                                .border_1()
+                                                .border_color(rgba(0xffffff20))
+                                                .text_xs()
+                                                .text_color(rgba(0xffffff99))
+                                                .child("Cached"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("lyrics-refresh-btn")
+                                            .px_2()
+                                            .py(px(2.5))
+                                            .rounded_full()
+                                            .bg(rgba(0xffffff12))
+                                            .border_1()
+                                            .border_color(rgba(0xffffff22))
+                                            .when(!self.refreshing_lyrics, |d| {
+                                                d.hover(|s| s.bg(rgba(0xffffff24))).cursor_pointer()
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if self.refreshing_lyrics {
+                                                rgba(0xffffff77)
+                                            } else {
+                                                rgba(0xffffffcc)
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.refresh_lyrics();
+                                                cx.notify();
+                                            }))
+                                            .child(refresh_full_label),
                                     ),
                             ),
                     ),
@@ -1636,6 +1745,48 @@ impl LuckyMatchView {
                     ),
             );
         }
+
+        menu = menu
+            .child(div().h(px(1.0)).w_full().my_0p5().bg(rgba(0xffffff14)))
+            .child(
+                div()
+                    .id("provider-opt-refresh")
+                    .w_full()
+                    .px_2p5()
+                    .py(px(6.0))
+                    .rounded_md()
+                    .when(!self.refreshing_lyrics, |d| {
+                        d.hover(|s| s.bg(rgba(0xffffff16))).cursor_pointer()
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.refresh_lyrics();
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if self.refreshing_lyrics {
+                                rgba(0xffffff77)
+                            } else {
+                                rgb(0xffffff)
+                            })
+                            .child(if self.refreshing_lyrics {
+                                "Refreshing lyrics…"
+                            } else {
+                                "↻ Refresh lyrics"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgba(0xffffff77))
+                            .child("Live"),
+                    ),
+            );
 
         div()
             .id("provider-dropdown-overlay")

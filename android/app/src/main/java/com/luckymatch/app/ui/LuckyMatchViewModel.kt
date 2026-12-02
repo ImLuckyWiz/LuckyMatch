@@ -460,6 +460,84 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun refreshLyrics() {
+        val state = _uiState.value
+        val track = state.track ?: return
+        providerFetchJob?.cancel()
+        providerFetchJob = null
+
+        val targetSource = state.selectedLyricsSource
+        _uiState.update {
+            it.copy(
+                isFetchingProviderLyrics = true,
+                providerError = null,
+            )
+        }
+
+        providerFetchJob = viewModelScope.launch(Dispatchers.IO) {
+            val fetched = runCatching {
+                if (targetSource != null) {
+                    client.refreshLyricsFromSource(
+                        title = track.title,
+                        artist = track.artist,
+                        spotifyTrackId = track.spotifyTrackId,
+                        alternateSpotifyIds = track.alternateSpotifyIds,
+                        isrc = track.isrc,
+                        durationMs = track.durationMs,
+                        source = targetSource,
+                    )
+                } else {
+                    client.refreshLyrics(
+                        title = track.title,
+                        artist = track.artist,
+                        spotifyTrackId = track.spotifyTrackId,
+                        alternateSpotifyIds = track.alternateSpotifyIds,
+                        isrc = track.isrc,
+                        durationMs = track.durationMs,
+                    )
+                }
+            }.getOrNull()
+            val cacheCount = countCacheFiles()
+            val latestState = _uiState.value
+            val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec)
+                ?: latestState.currentPosSec
+            val snap = fetched?.document?.let {
+                evaluateDoc(it, latestPos, latestState.settings)
+            }
+            _uiState.update { cur ->
+                if (cur.track != null && isSameTrack(cur.track, track)) {
+                    if (fetched != null) {
+                        if (targetSource == null) {
+                            hasFetchedAutoWaterfall = true
+                        }
+                        val updatedCache = (cur.cachedLyricsBySource - FfiLyricsSource.CACHE) +
+                            (fetched.source to fetched)
+                        cur.copy(
+                            lyrics = fetched,
+                            cachedLyricsBySource = updatedCache,
+                            isFetchingProviderLyrics = false,
+                            providerError = null,
+                            currentPosSec = latestPos,
+                            syncSnapshot = snap,
+                            lyricsCacheCount = cacheCount,
+                        )
+                    } else {
+                        cur.copy(
+                            isFetchingProviderLyrics = false,
+                            providerError = "Could not refresh lyrics",
+                            lyricsCacheCount = cacheCount,
+                        )
+                    }
+                } else {
+                    cur.copy(lyricsCacheCount = cacheCount)
+                }
+            }
+            if (fetched != null) {
+                resetSongEndIfBeforeTrigger()
+            }
+        }
+    }
+
     private fun countCacheFiles(): Int {
         val dir = File(getApplication<Application>().applicationContext.cacheDir, "lyrics")
         if (!dir.exists()) return 0

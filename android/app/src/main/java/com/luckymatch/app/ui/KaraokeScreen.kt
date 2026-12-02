@@ -198,6 +198,7 @@ fun KaraokeScreen(
                     dynamicAccent = state.settings.dynamicAccent,
                     onAccentExtracted = viewModel::updateAccentColor,
                     onSelectLyricsProvider = viewModel::selectLyricsProvider,
+                    onRefreshLyrics = viewModel::refreshLyrics,
                 )
             }
 
@@ -539,6 +540,7 @@ private fun TrackHeader(
     dynamicAccent: Boolean,
     onAccentExtracted: (Color) -> Unit,
     onSelectLyricsProvider: (FfiLyricsSource?) -> Unit,
+    onRefreshLyrics: () -> Unit,
 ) {
     val context = LocalContext.current
     var providerMenuExpanded by remember { mutableStateOf(false) }
@@ -627,84 +629,52 @@ private fun TrackHeader(
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(modifier = Modifier.height(4.dp))
-            Box {
-                Surface(
-                    color = accentColor.copy(alpha = 0.22f),
-                    shape = RoundedCornerShape(999.dp),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .clickable { providerMenuExpanded = true },
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Box {
+                    Surface(
+                        color = accentColor.copy(alpha = 0.22f),
+                        shape = RoundedCornerShape(999.dp),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable { providerMenuExpanded = true },
                     ) {
-                        if (isFetchingProviderLyrics) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(11.dp),
-                                strokeWidth = 1.6.dp,
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            if (isFetchingProviderLyrics) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(11.dp),
+                                    strokeWidth = 1.6.dp,
+                                    color = Color(0xFFE2E8F0),
+                                )
+                            }
+                            Text(
+                                text = sourceText,
+                                fontSize = 11.sp,
                                 color = Color(0xFFE2E8F0),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Icon(
+                                imageVector = Icons.Default.KeyboardArrowDown,
+                                contentDescription = "Choose lyrics provider",
+                                tint = Color(0xFFE2E8F0).copy(alpha = 0.8f),
+                                modifier = Modifier.size(14.dp),
                             )
                         }
-                        Text(
-                            text = sourceText,
-                            fontSize = 11.sp,
-                            color = Color(0xFFE2E8F0),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = Icons.Default.KeyboardArrowDown,
-                            contentDescription = "Choose lyrics provider",
-                            tint = Color(0xFFE2E8F0).copy(alpha = 0.8f),
-                            modifier = Modifier.size(14.dp),
-                        )
                     }
-                }
 
-                DropdownMenu(
-                    expanded = providerMenuExpanded,
-                    onDismissRequest = { providerMenuExpanded = false },
-                    containerColor = Color(0xFF141824),
-                ) {
-                    val isAutoSelected = selectedLyricsSource == null
-                    DropdownMenuItem(
-                        text = {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(
-                                    text = "Auto (Best)",
-                                    fontSize = 13.sp,
-                                    fontWeight = if (isAutoSelected) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isAutoSelected) accentColor else Color.White,
-                                )
-                                Spacer(modifier = Modifier.width(12.dp))
-                                if (isAutoSelected) {
-                                    Icon(
-                                        imageVector = Icons.Default.Check,
-                                        contentDescription = "Selected",
-                                        tint = accentColor,
-                                        modifier = Modifier.size(16.dp),
-                                    )
-                                }
-                            }
-                        },
-                        onClick = {
-                            providerMenuExpanded = false
-                            onSelectLyricsProvider(null)
-                        },
-                    )
-
-                    HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
-
-                    for (provider in manualProviders) {
-                        val cached = cachedLyricsBySource[provider]
-                        val isSelected = selectedLyricsSource == provider
-                        val statusBadge = cached?.let { lyricsKindLabel(it.document.kind) } ?: "Fetch"
+                    DropdownMenu(
+                        expanded = providerMenuExpanded,
+                        onDismissRequest = { providerMenuExpanded = false },
+                        containerColor = Color(0xFF141824),
+                    ) {
+                        val isAutoSelected = selectedLyricsSource == null
                         DropdownMenuItem(
                             text = {
                                 Row(
@@ -712,38 +682,138 @@ private fun TrackHeader(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Row(
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                    ) {
-                                        Text(
-                                            text = lyricsSourceLabel(provider),
-                                            fontSize = 13.sp,
-                                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
-                                            color = if (isSelected) accentColor else Color.White,
-                                        )
-                                        if (isSelected) {
-                                            Icon(
-                                                imageVector = Icons.Default.Check,
-                                                contentDescription = "Selected",
-                                                tint = accentColor,
-                                                modifier = Modifier.size(15.dp),
-                                            )
-                                        }
-                                    }
-                                    Spacer(modifier = Modifier.width(14.dp))
                                     Text(
-                                        text = statusBadge,
-                                        fontSize = 11.sp,
-                                        fontWeight = if (cached != null) FontWeight.SemiBold else FontWeight.Normal,
-                                        color = if (cached != null) accentColor else Color.White.copy(alpha = 0.50f),
+                                        text = "Auto (Best)",
+                                        fontSize = 13.sp,
+                                        fontWeight = if (isAutoSelected) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isAutoSelected) accentColor else Color.White,
                                     )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    if (isAutoSelected) {
+                                        Icon(
+                                            imageVector = Icons.Default.Check,
+                                            contentDescription = "Selected",
+                                            tint = accentColor,
+                                            modifier = Modifier.size(16.dp),
+                                        )
+                                    }
                                 }
                             },
                             onClick = {
                                 providerMenuExpanded = false
-                                onSelectLyricsProvider(provider)
+                                onSelectLyricsProvider(null)
                             },
+                        )
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+
+                        for (provider in manualProviders) {
+                            val cached = cachedLyricsBySource[provider]
+                            val isSelected = selectedLyricsSource == provider
+                            val isActive = isSelected || (isAutoSelected && lyrics?.source == provider)
+                            val statusBadge = cached?.let { lyricsKindLabel(it.document.kind) } ?: "Fetch"
+                            DropdownMenuItem(
+                                text = {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Text(
+                                                text = lyricsSourceLabel(provider),
+                                                fontSize = 13.sp,
+                                                fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                                color = if (isActive) accentColor else Color.White,
+                                            )
+                                            if (isActive) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Check,
+                                                    contentDescription = "Active",
+                                                    tint = accentColor,
+                                                    modifier = Modifier.size(15.dp),
+                                                )
+                                            }
+                                        }
+                                        Spacer(modifier = Modifier.width(14.dp))
+                                        Text(
+                                            text = statusBadge,
+                                            fontSize = 11.sp,
+                                            fontWeight = if (cached != null) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (cached != null) accentColor else Color.White.copy(alpha = 0.50f),
+                                        )
+                                    }
+                                },
+                                onClick = {
+                                    providerMenuExpanded = false
+                                    onSelectLyricsProvider(provider)
+                                },
+                            )
+                        }
+
+                        HorizontalDivider(color = Color.White.copy(alpha = 0.10f))
+
+                        DropdownMenuItem(
+                            text = {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        tint = Color.White.copy(alpha = 0.85f),
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                    Text(
+                                        text = "Refresh lyrics",
+                                        fontSize = 13.sp,
+                                        color = Color.White,
+                                    )
+                                }
+                            },
+                            enabled = !isFetchingProviderLyrics,
+                            onClick = {
+                                providerMenuExpanded = false
+                                onRefreshLyrics()
+                            },
+                        )
+                    }
+                }
+
+                if (lyrics != null && lyrics.fromCache && lyrics.source != FfiLyricsSource.CACHE) {
+                    Surface(
+                        color = Color.White.copy(alpha = 0.10f),
+                        shape = RoundedCornerShape(999.dp),
+                    ) {
+                        Text(
+                            text = "Cached",
+                            fontSize = 10.sp,
+                            color = Color.White.copy(alpha = 0.72f),
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp),
+                        )
+                    }
+                }
+
+                Surface(
+                    color = Color.White.copy(alpha = 0.10f),
+                    shape = RoundedCornerShape(999.dp),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(enabled = !isFetchingProviderLyrics, onClick = onRefreshLyrics),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.5.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Refresh,
+                            contentDescription = "Refresh lyrics",
+                            tint = Color.White.copy(alpha = if (isFetchingProviderLyrics) 0.4f else 0.85f),
+                            modifier = Modifier.size(13.dp),
                         )
                     }
                 }

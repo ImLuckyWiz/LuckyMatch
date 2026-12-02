@@ -132,6 +132,7 @@ pub struct FfiLyricsDocument {
 pub struct FfiLyricsResult {
     pub document: FfiLyricsDocument,
     pub source: FfiLyricsSource,
+    pub from_cache: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -282,6 +283,50 @@ impl LuckyMatchClient {
         };
         self.engine
             .fetch_lyrics_for_provider(&query, source.into())
+            .await
+            .map(Into::into)
+    }
+
+    pub async fn refresh_lyrics(
+        &self,
+        title: String,
+        artist: String,
+        spotify_track_id: Option<String>,
+        alternate_spotify_ids: Vec<String>,
+        isrc: Option<String>,
+        duration_ms: Option<u64>,
+    ) -> Option<FfiLyricsResult> {
+        let query = LyricsQuery {
+            title,
+            artist,
+            spotify_track_id,
+            alternate_spotify_ids,
+            isrc,
+            duration_ms,
+        };
+        self.engine.fetch_lyrics_fresh(&query).await.map(Into::into)
+    }
+
+    pub async fn refresh_lyrics_from_source(
+        &self,
+        title: String,
+        artist: String,
+        spotify_track_id: Option<String>,
+        alternate_spotify_ids: Vec<String>,
+        isrc: Option<String>,
+        duration_ms: Option<u64>,
+        source: FfiLyricsSource,
+    ) -> Option<FfiLyricsResult> {
+        let query = LyricsQuery {
+            title,
+            artist,
+            spotify_track_id,
+            alternate_spotify_ids,
+            isrc,
+            duration_ms,
+        };
+        self.engine
+            .refresh_lyrics_for_provider(&query, source.into())
             .await
             .map(Into::into)
     }
@@ -469,6 +514,7 @@ impl From<LyricsResult> for FfiLyricsResult {
         Self {
             document: r.document.into(),
             source: r.source.into(),
+            from_cache: r.from_cache,
         }
     }
 }
@@ -613,6 +659,7 @@ mod tests {
             .await
             .expect("custom lyrics");
         assert_eq!(custom.source, FfiLyricsSource::Custom);
+        assert!(!custom.from_cache);
         assert_eq!(custom.document.lines[0].text, "Custom FFI line");
 
         let missing_cache = client
@@ -627,6 +674,48 @@ mod tests {
             )
             .await;
         assert!(missing_cache.is_none());
+
+        // Write a cache file with "Source": "SpicyLyrics" and verify FFI returns source=SpicyLyrics, from_cache=true.
+        std::fs::write(
+            cache_dir.join("sp_cached.json"),
+            r#"{"Type":"Line","Source":"SpicyLyrics","Content":[{"Type":"Line","StartTime":1.0,"EndTime":3.0,"Text":"Cached spicy"}]}"#,
+        )
+        .unwrap();
+        let cached_spicy = client
+            .fetch_lyrics_from_source(
+                "Title".into(),
+                "Artist".into(),
+                Some("sp_cached".into()),
+                vec![],
+                None,
+                Some(20_000),
+                FfiLyricsSource::Cache,
+            )
+            .await
+            .expect("cached spicy");
+        assert_eq!(cached_spicy.source, FfiLyricsSource::SpicyLyrics);
+        assert!(cached_spicy.from_cache);
+
+        // Legacy cache file without "Source" falls back to FfiLyricsSource::Cache with from_cache=true.
+        std::fs::write(
+            cache_dir.join("sp_legacy.json"),
+            r#"{"Type":"Line","Content":[{"Type":"Line","StartTime":1.0,"EndTime":3.0,"Text":"Legacy cached"}]}"#,
+        )
+        .unwrap();
+        let cached_legacy = client
+            .fetch_lyrics_from_source(
+                "Title".into(),
+                "Artist".into(),
+                Some("sp_legacy".into()),
+                vec![],
+                None,
+                Some(20_000),
+                FfiLyricsSource::Cache,
+            )
+            .await
+            .expect("cached legacy");
+        assert_eq!(cached_legacy.source, FfiLyricsSource::Cache);
+        assert!(cached_legacy.from_cache);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -158,7 +158,13 @@ fn render_frame<W: Write>(
     write!(out, "\r\n")?;
 
     let src_label = lyrics
-        .map(|l| format!("{} ({:?})", source_name(l.source), l.document.kind))
+        .map(|l| {
+            if l.from_cache && l.source != LyricsSource::Cache {
+                format!("{} ({:?}, Cached)", source_name(l.source), l.document.kind)
+            } else {
+                format!("{} ({:?})", source_name(l.source), l.document.kind)
+            }
+        })
         .unwrap_or_else(|| "Searching lyrics...".to_string());
 
     queue!(out, SetForegroundColor(Color::DarkGrey))?;

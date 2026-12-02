@@ -72,6 +72,31 @@ pub fn fetch_lyrics_streaming(
             query,
             tx,
             false,
+            false,
+            WaterfallEndpoints::default(),
+        )
+        .await;
+    });
+
+    rx
+}
+
+/// Run the 6-tier lyrics waterfall bypassing the local disk cache and stream strictly improving live results.
+pub fn fetch_lyrics_streaming_fresh(
+    client: reqwest::Client,
+    config: LuckyMatchConfig,
+    query: LyricsQuery,
+) -> mpsc::UnboundedReceiver<LyricsResult> {
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        run_waterfall_with_endpoints(
+            client,
+            config,
+            query,
+            tx,
+            false,
+            true,
             WaterfallEndpoints::default(),
         )
         .await;
@@ -96,6 +121,31 @@ pub fn fetch_lyrics_streaming_all(
             config,
             query,
             tx,
+            true,
+            false,
+            WaterfallEndpoints::default(),
+        )
+        .await;
+    });
+
+    rx
+}
+
+/// Run the 6-tier lyrics waterfall bypassing the local disk cache and stream every discovered live provider result.
+pub fn fetch_lyrics_streaming_all_fresh(
+    client: reqwest::Client,
+    config: LuckyMatchConfig,
+    query: LyricsQuery,
+) -> mpsc::UnboundedReceiver<LyricsResult> {
+    let (tx, rx) = mpsc::unbounded_channel();
+
+    tokio::spawn(async move {
+        run_waterfall_with_endpoints(
+            client,
+            config,
+            query,
+            tx,
+            true,
             true,
             WaterfallEndpoints::default(),
         )
@@ -126,6 +176,27 @@ pub async fn fetch_lyrics(
     best
 }
 
+/// Run the waterfall bypassing disk cache and return the highest-quality live lyrics result (updating disk cache).
+pub async fn fetch_lyrics_fresh(
+    client: &reqwest::Client,
+    config: &LuckyMatchConfig,
+    query: &LyricsQuery,
+) -> Option<LyricsResult> {
+    let mut rx = fetch_lyrics_streaming_fresh(client.clone(), config.clone(), query.clone());
+    let mut best: Option<LyricsResult> = None;
+    while let Some(res) = rx.recv().await {
+        let score = res.quality_score();
+        let is_better = best.as_ref().is_none_or(|b| score > b.quality_score());
+        if is_better {
+            best = Some(res);
+        }
+        if score >= 85 {
+            break;
+        }
+    }
+    best
+}
+
 /// Query a specific `LyricsSource` directly, bypassing `best_score` short-circuits and disk cache
 /// overrides. For `SpicyLyrics` and `Amll`, still tries the primary `spotify_track_id` followed
 /// by `alternate_spotify_ids` preferring a `Syllable` result.
@@ -140,6 +211,25 @@ pub async fn fetch_lyrics_for_provider(
         config,
         query,
         source,
+        false,
+        &WaterfallEndpoints::default(),
+    )
+    .await
+}
+
+/// Force-fetch a specific `LyricsSource` live and update the disk cache with the result.
+pub async fn refresh_lyrics_for_provider(
+    client: &reqwest::Client,
+    config: &LuckyMatchConfig,
+    query: &LyricsQuery,
+    source: LyricsSource,
+) -> Option<LyricsResult> {
+    fetch_lyrics_for_provider_with_endpoints(
+        client,
+        config,
+        query,
+        source,
+        true,
         &WaterfallEndpoints::default(),
     )
     .await
@@ -150,6 +240,7 @@ async fn fetch_lyrics_for_provider_with_endpoints(
     config: &LuckyMatchConfig,
     query: &LyricsQuery,
     source: LyricsSource,
+    save_to_cache: bool,
     endpoints: &WaterfallEndpoints,
 ) -> Option<LyricsResult> {
     let mut res = match source {
@@ -160,16 +251,18 @@ async fn fetch_lyrics_for_provider_with_endpoints(
                 document: doc,
                 source: LyricsSource::Custom,
                 duration_ms: None,
+                from_cache: false,
             }
         }
         LyricsSource::Cache => {
             let cache_dir = config.cache_dir.as_deref()?;
             let key = cache_key_for_query(query);
-            let doc = load_cache(cache_dir, &key)?;
+            let (doc, cached_source) = load_cache(cache_dir, &key)?;
             LyricsResult {
                 document: doc,
-                source: LyricsSource::Cache,
+                source: cached_source,
                 duration_ms: None,
+                from_cache: true,
             }
         }
         LyricsSource::SpicyLyrics => {
@@ -189,6 +282,7 @@ async fn fetch_lyrics_for_provider_with_endpoints(
                 document: doc,
                 source: LyricsSource::SpicyLyrics,
                 duration_ms,
+                from_cache: false,
             }
         }
         LyricsSource::Amll => {
@@ -202,6 +296,7 @@ async fn fetch_lyrics_for_provider_with_endpoints(
                 document: doc,
                 source: LyricsSource::Amll,
                 duration_ms,
+                from_cache: false,
             }
         }
         LyricsSource::NetEase => {
@@ -210,6 +305,7 @@ async fn fetch_lyrics_for_provider_with_endpoints(
                 document: doc,
                 source: LyricsSource::NetEase,
                 duration_ms,
+                from_cache: false,
             }
         }
         LyricsSource::LrcLib => {
@@ -218,10 +314,29 @@ async fn fetch_lyrics_for_provider_with_endpoints(
                 document: doc,
                 source: LyricsSource::LrcLib,
                 duration_ms,
+                from_cache: false,
             }
         }
     };
     populate_romanization(&mut res.document);
+    if save_to_cache
+        && matches!(
+            res.source,
+            LyricsSource::SpicyLyrics
+                | LyricsSource::Amll
+                | LyricsSource::NetEase
+                | LyricsSource::LrcLib
+        )
+    {
+        if let Some(cache_dir) = &config.cache_dir {
+            save_cache(
+                cache_dir,
+                &cache_key_for_query(query),
+                &res.document,
+                res.source,
+            );
+        }
+    }
     Some(res)
 }
 
@@ -262,6 +377,7 @@ async fn run_waterfall_with_endpoints(
     query: LyricsQuery,
     tx: mpsc::UnboundedSender<LyricsResult>,
     emit_all_discovered: bool,
+    bypass_cache: bool,
     endpoints: WaterfallEndpoints,
 ) {
     // 1. Custom local overrides
@@ -272,6 +388,7 @@ async fn run_waterfall_with_endpoints(
                 document: doc,
                 source: LyricsSource::Custom,
                 duration_ms: None,
+                from_cache: false,
             });
             return;
         }
@@ -281,19 +398,22 @@ async fn run_waterfall_with_endpoints(
     let mut best_score: u8 = 0;
 
     // 2. Local disk cache
-    if let Some(cache_dir) = &config.cache_dir {
-        if let Some(mut cached) = load_cache(cache_dir, &cache_key) {
-            populate_romanization(&mut cached);
-            let res = LyricsResult {
-                document: cached,
-                source: LyricsSource::Cache,
-                duration_ms: None,
-            };
-            let score = res.quality_score();
-            best_score = best_score.max(score);
-            let _ = tx.send(res);
-            if score >= 85 {
-                return;
+    if !bypass_cache {
+        if let Some(cache_dir) = &config.cache_dir {
+            if let Some((mut cached, cached_source)) = load_cache(cache_dir, &cache_key) {
+                populate_romanization(&mut cached);
+                let res = LyricsResult {
+                    document: cached,
+                    source: cached_source,
+                    duration_ms: None,
+                    from_cache: true,
+                };
+                let score = res.quality_score();
+                best_score = best_score.max(score);
+                let _ = tx.send(res);
+                if score >= 85 {
+                    return;
+                }
             }
         }
     }
@@ -331,12 +451,13 @@ async fn run_waterfall_with_endpoints(
                         document: doc,
                         source: LyricsSource::SpicyLyrics,
                         duration_ms,
+                        from_cache: false,
                     };
                     let score = result.quality_score();
                     let improved = score > best_score;
                     if improved {
                         if let Some(cache_dir) = &config.cache_dir {
-                            save_cache(cache_dir, &cache_key, &result.document);
+                            save_cache(cache_dir, &cache_key, &result.document, result.source);
                         }
                         best_score = score;
                     }
@@ -362,12 +483,13 @@ async fn run_waterfall_with_endpoints(
                 document: doc,
                 source: LyricsSource::Amll,
                 duration_ms,
+                from_cache: false,
             };
             let score = result.quality_score();
             let improved = score > best_score;
             if improved {
                 if let Some(cache_dir) = &config.cache_dir {
-                    save_cache(cache_dir, &cache_key, &result.document);
+                    save_cache(cache_dir, &cache_key, &result.document, result.source);
                 }
                 best_score = score;
             }
@@ -387,13 +509,14 @@ async fn run_waterfall_with_endpoints(
             document: doc,
             source: LyricsSource::NetEase,
             duration_ms,
+            from_cache: false,
         };
         let score = result.quality_score();
         let improved = score > best_score;
         if improved {
             if result.document.kind == LyricsKind::Syllable {
                 if let Some(cache_dir) = &config.cache_dir {
-                    save_cache(cache_dir, &cache_key, &result.document);
+                    save_cache(cache_dir, &cache_key, &result.document, result.source);
                 }
             }
             best_score = score;
@@ -412,12 +535,13 @@ async fn run_waterfall_with_endpoints(
                 document: doc,
                 source: LyricsSource::LrcLib,
                 duration_ms,
+                from_cache: false,
             };
             let score = result.quality_score();
             let improved = score > best_score;
             if improved {
                 if let Some(cache_dir) = &config.cache_dir {
-                    save_cache(cache_dir, &cache_key, &result.document);
+                    save_cache(cache_dir, &cache_key, &result.document, result.source);
                 }
                 best_score = score;
             }
@@ -437,11 +561,12 @@ async fn run_waterfall_with_endpoints(
                     document: doc,
                     source: LyricsSource::SpicyLyrics,
                     duration_ms,
+                    from_cache: false,
                 };
                 let improved = result.quality_score() > best_score;
                 if improved {
                     if let Some(cache_dir) = &config.cache_dir {
-                        save_cache(cache_dir, &cache_key, &result.document);
+                        save_cache(cache_dir, &cache_key, &result.document, result.source);
                     }
                 }
                 if improved || emit_all_discovered {
@@ -834,17 +959,20 @@ mod tests {
             query.clone(),
             tx,
             false,
+            false,
             endpoints,
         )
         .await;
 
         let res = rx.recv().await.expect("should receive spicy syllable");
         assert_eq!(res.source, LyricsSource::SpicyLyrics);
+        assert!(!res.from_cache);
         assert_eq!(res.document.kind, LyricsKind::Syllable);
         assert_eq!(res.document.lines[0].text, "Upgraded");
 
-        let cached = load_cache(&cache_dir, &cache_key_for_query(&query))
+        let (cached, cached_source) = load_cache(&cache_dir, &cache_key_for_query(&query))
             .expect("upgraded syllable should be cached under primary key");
+        assert_eq!(cached_source, LyricsSource::SpicyLyrics);
         assert_eq!(cached.kind, LyricsKind::Syllable);
         assert_eq!(cached.lines[0].text, "Upgraded");
 
@@ -888,6 +1016,7 @@ mod tests {
             &config,
             &query,
             LyricsSource::SpicyLyrics,
+            false,
             &endpoints,
         )
         .await
@@ -936,17 +1065,20 @@ mod tests {
             query.clone(),
             tx,
             false,
+            false,
             endpoints,
         )
         .await;
 
         let res = rx.recv().await.expect("should receive amll syllable");
         assert_eq!(res.source, LyricsSource::Amll);
+        assert!(!res.from_cache);
         assert_eq!(res.document.kind, LyricsKind::Syllable);
         assert_eq!(res.document.lines[0].text, "AMLLSyllable");
 
-        let cached = load_cache(&cache_dir, &cache_key_for_query(&query))
+        let (cached, cached_source) = load_cache(&cache_dir, &cache_key_for_query(&query))
             .expect("amll syllable should be cached under primary key");
+        assert_eq!(cached_source, LyricsSource::Amll);
         assert_eq!(cached.kind, LyricsKind::Syllable);
         assert_eq!(cached.lines[0].text, "AMLLSyllable");
 
@@ -973,7 +1105,12 @@ mod tests {
             &serde_json::from_str::<Value>(&spicy_syllable_response("CachedSyl")).unwrap()["Body"],
         )
         .unwrap();
-        save_cache(&cache_dir, &cache_key_for_query(&query), &cached_doc);
+        save_cache(
+            &cache_dir,
+            &cache_key_for_query(&query),
+            &cached_doc,
+            LyricsSource::SpicyLyrics,
+        );
 
         let endpoints = spawn_mock_server(|path| {
             if path == "/spicy/v1/lyrics/alt_id" {
@@ -1033,11 +1170,13 @@ mod tests {
             &config,
             &query,
             LyricsSource::Custom,
+            false,
             &endpoints,
         )
         .await
         .expect("custom");
         assert_eq!(custom.source, LyricsSource::Custom);
+        assert!(!custom.from_cache);
         assert_eq!(custom.document.lines[0].text, "Custom Line");
 
         let cache = fetch_lyrics_for_provider_with_endpoints(
@@ -1045,11 +1184,13 @@ mod tests {
             &config,
             &query,
             LyricsSource::Cache,
+            false,
             &endpoints,
         )
         .await
         .expect("cache");
-        assert_eq!(cache.source, LyricsSource::Cache);
+        assert_eq!(cache.source, LyricsSource::SpicyLyrics);
+        assert!(cache.from_cache);
         assert_eq!(cache.document.lines[0].text, "CachedSyl");
 
         let spicy = fetch_lyrics_for_provider_with_endpoints(
@@ -1057,11 +1198,13 @@ mod tests {
             &config,
             &query,
             LyricsSource::SpicyLyrics,
+            false,
             &endpoints,
         )
         .await
         .expect("spicy");
         assert_eq!(spicy.source, LyricsSource::SpicyLyrics);
+        assert!(!spicy.from_cache);
         assert_eq!(spicy.document.lines[0].text, "SpicyAlt");
 
         let amll = fetch_lyrics_for_provider_with_endpoints(
@@ -1069,6 +1212,7 @@ mod tests {
             &config,
             &query,
             LyricsSource::Amll,
+            false,
             &endpoints,
         )
         .await
@@ -1081,6 +1225,7 @@ mod tests {
             &config,
             &query,
             LyricsSource::NetEase,
+            false,
             &endpoints,
         )
         .await
@@ -1094,6 +1239,7 @@ mod tests {
             &config,
             &query,
             LyricsSource::LrcLib,
+            false,
             &endpoints,
         )
         .await
@@ -1159,6 +1305,7 @@ mod tests {
             query.clone(),
             tx_strict,
             false,
+            false,
             endpoints.clone(),
         )
         .await;
@@ -1176,6 +1323,7 @@ mod tests {
             query,
             tx_all,
             true,
+            false,
             endpoints,
         )
         .await;
@@ -1187,5 +1335,130 @@ mod tests {
             all_sources,
             vec![LyricsSource::NetEase, LyricsSource::SpicyLyrics]
         );
+    }
+
+    #[tokio::test]
+    async fn cache_preserves_source_and_bypass_cache_overwrites_with_live_lyrics() {
+        let cache_dir = temp_test_dir("cache_source_refresh");
+        let query = LyricsQuery {
+            title: "Track".into(),
+            artist: "Artist".into(),
+            spotify_track_id: Some("track_refresh".into()),
+            alternate_spotify_ids: Vec::new(),
+            isrc: None,
+            duration_ms: Some(10_000),
+        };
+        let key = cache_key_for_query(&query);
+
+        // Pre-populate legacy cache JSON without a "Source" field.
+        let legacy_doc = LyricsDocument::from_spicy_or_cache_json(
+            &serde_json::from_str::<Value>(&spicy_syllable_response("LegacyCached")).unwrap()
+                ["Body"],
+        )
+        .unwrap();
+        std::fs::write(
+            cache_dir.join(format!("{key}.json")),
+            serde_json::to_string_pretty(&legacy_doc.to_cache_json()).unwrap(),
+        )
+        .unwrap();
+
+        let endpoints = spawn_mock_server(|path| {
+            if path == "/spicy/v1/lyrics/track_refresh" {
+                return (
+                    200,
+                    "application/json",
+                    spicy_syllable_response("FreshSpicy"),
+                    Duration::ZERO,
+                );
+            }
+            if path == "/amll/track_refresh.ttml" {
+                return (
+                    200,
+                    "application/xml",
+                    amll_syllable_ttml("FreshAmll"),
+                    Duration::ZERO,
+                );
+            }
+            (404, "text/plain", String::new(), Duration::ZERO)
+        })
+        .await;
+
+        let config = LuckyMatchConfig {
+            spicy_lyrics_api_key: Some("k".into()),
+            cache_dir: Some(cache_dir.clone()),
+            ..Default::default()
+        };
+        let client = reqwest::Client::new();
+
+        // Normal waterfall loads legacy cache with LyricsSource::Cache and from_cache = true.
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        run_waterfall_with_endpoints(
+            client.clone(),
+            config.clone(),
+            query.clone(),
+            tx1,
+            false,
+            false,
+            endpoints.clone(),
+        )
+        .await;
+        let first = rx1.recv().await.expect("legacy cache hit");
+        assert_eq!(first.source, LyricsSource::Cache);
+        assert!(first.from_cache);
+        assert_eq!(first.document.lines[0].text, "LegacyCached");
+
+        // Bypass-cache waterfall fetches live SpicyLyrics and overwrites cache with "Source": "SpicyLyrics".
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+        run_waterfall_with_endpoints(
+            client.clone(),
+            config.clone(),
+            query.clone(),
+            tx2,
+            false,
+            true,
+            endpoints.clone(),
+        )
+        .await;
+        let fresh = rx2.recv().await.expect("fresh spicy");
+        assert_eq!(fresh.source, LyricsSource::SpicyLyrics);
+        assert!(!fresh.from_cache);
+        assert_eq!(fresh.document.lines[0].text, "FreshSpicy");
+
+        // Subsequent normal waterfall loads from cache with real source = SpicyLyrics and from_cache = true.
+        let (tx3, mut rx3) = mpsc::unbounded_channel();
+        run_waterfall_with_endpoints(
+            client.clone(),
+            config.clone(),
+            query.clone(),
+            tx3,
+            false,
+            false,
+            endpoints.clone(),
+        )
+        .await;
+        let cached_spicy = rx3.recv().await.expect("cached spicy");
+        assert_eq!(cached_spicy.source, LyricsSource::SpicyLyrics);
+        assert!(cached_spicy.from_cache);
+        assert_eq!(cached_spicy.document.lines[0].text, "FreshSpicy");
+
+        // Refreshing a specific provider updates the disk cache with that provider's Source.
+        let refreshed_amll = fetch_lyrics_for_provider_with_endpoints(
+            &client,
+            &config,
+            &query,
+            LyricsSource::Amll,
+            true,
+            &endpoints,
+        )
+        .await
+        .expect("refreshed amll");
+        assert_eq!(refreshed_amll.source, LyricsSource::Amll);
+        assert!(!refreshed_amll.from_cache);
+        let (reloaded_doc, reloaded_source) =
+            load_cache(&cache_dir, &key).expect("updated cache");
+        assert_eq!(reloaded_source, LyricsSource::Amll);
+        assert_eq!(reloaded_doc.lines[0].text, "FreshAmll");
+
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::lyrics::lrc::parse_lrc;
-use crate::lyrics::model::LyricsDocument;
+use crate::lyrics::model::{LyricsDocument, LyricsSource};
 use crate::lyrics::normalize::sanitize_file_name;
 use crate::lyrics::ttml::parse_ttml;
 use crate::lyrics::waterfall::LyricsQuery;
@@ -86,7 +86,29 @@ pub fn check_custom_lyrics(custom_dir: &Path, query: &LyricsQuery) -> Option<Lyr
     None
 }
 
-pub fn load_cache(cache_dir: &Path, key: &str) -> Option<LyricsDocument> {
+fn source_to_cache_str(source: LyricsSource) -> Option<&'static str> {
+    match source {
+        LyricsSource::SpicyLyrics => Some("SpicyLyrics"),
+        LyricsSource::Amll => Some("Amll"),
+        LyricsSource::NetEase => Some("NetEase"),
+        LyricsSource::LrcLib => Some("LrcLib"),
+        LyricsSource::Custom => Some("Custom"),
+        LyricsSource::Cache => None,
+    }
+}
+
+fn source_from_cache_str(raw: &str) -> Option<LyricsSource> {
+    match raw.trim() {
+        "SpicyLyrics" => Some(LyricsSource::SpicyLyrics),
+        "Amll" => Some(LyricsSource::Amll),
+        "NetEase" => Some(LyricsSource::NetEase),
+        "LrcLib" => Some(LyricsSource::LrcLib),
+        "Custom" => Some(LyricsSource::Custom),
+        _ => None,
+    }
+}
+
+pub fn load_cache(cache_dir: &Path, key: &str) -> Option<(LyricsDocument, LyricsSource)> {
     if key.trim().is_empty() {
         return None;
     }
@@ -94,10 +116,16 @@ pub fn load_cache(cache_dir: &Path, key: &str) -> Option<LyricsDocument> {
     let raw = std::fs::read_to_string(file).ok()?;
     let clean = raw.trim_start_matches('\u{FEFF}');
     let val = serde_json::from_str::<Value>(clean).ok()?;
-    LyricsDocument::from_spicy_or_cache_json(&val)
+    let source = val
+        .get("Source")
+        .and_then(Value::as_str)
+        .and_then(source_from_cache_str)
+        .unwrap_or(LyricsSource::Cache);
+    let doc = LyricsDocument::from_spicy_or_cache_json(&val)?;
+    Some((doc, source))
 }
 
-pub fn save_cache(cache_dir: &Path, key: &str, doc: &LyricsDocument) {
+pub fn save_cache(cache_dir: &Path, key: &str, doc: &LyricsDocument, source: LyricsSource) {
     if key.trim().is_empty() || doc.lines.is_empty() {
         return;
     }
@@ -105,7 +133,11 @@ pub fn save_cache(cache_dir: &Path, key: &str, doc: &LyricsDocument) {
         return;
     }
     let file = cache_dir.join(format!("{key}.json"));
-    if let Ok(serialized) = serde_json::to_string_pretty(&doc.to_cache_json()) {
+    let mut json_val = doc.to_cache_json();
+    if let (Some(obj), Some(src_str)) = (json_val.as_object_mut(), source_to_cache_str(source)) {
+        obj.insert("Source".to_string(), Value::String(src_str.to_string()));
+    }
+    if let Ok(serialized) = serde_json::to_string_pretty(&json_val) {
         let _ = std::fs::write(file, serialized);
     }
 }
