@@ -21,8 +21,10 @@ pub use lyrics::{
 pub use metadata::{SpotifyResolver, SpotifyTrackInfo};
 pub use recognition::{recognize_pcm_16khz, RecognitionMatch};
 pub use sync::{
-    compute_song_end_trigger_sec, evaluate_lyrics, PlaybackClock, SyllableProgress, SyncSnapshot,
-    SONG_END_DURATION_BUFFER_SEC, SONG_END_LYRICS_BUFFER_SEC,
+    compute_song_end_trigger_sec, evaluate_lyrics, evaluate_lyrics_with_config, ActiveGap,
+    GapConfig, GapKind, PlaybackClock, SyllableProgress, SyncSnapshot, DEFAULT_MIN_GAP_SEC,
+    GAP_CUE_SEC, GAP_LEAD_IN_SEC, GAP_WARNING_SEC, SONG_END_DURATION_BUFFER_SEC,
+    SONG_END_LYRICS_BUFFER_SEC,
 };
 pub use updater::{
     check_latest_release, download_asset_to_file, is_newer_version, ReleaseAsset, ReleaseInfo,

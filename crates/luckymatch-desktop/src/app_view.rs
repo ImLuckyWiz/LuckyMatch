@@ -10,8 +10,8 @@ use gpui::{
     RenderImage, Rgba, SharedString, Task, Window,
 };
 use luckymatch_core::{
-    compute_song_end_trigger_sec, evaluate_lyrics, LuckyMatchConfig, LyricsKind, LyricsResult,
-    LyricsSource, PlaybackClock, RecognizedTrack, ReleaseInfo, SyllableProgress,
+    compute_song_end_trigger_sec, evaluate_lyrics_with_config, LuckyMatchConfig, LyricsKind,
+    LyricsResult, LyricsSource, PlaybackClock, RecognizedTrack, ReleaseInfo, SyllableProgress,
 };
 
 use crate::audio_capture::CaptureSource;
@@ -19,8 +19,9 @@ use crate::backend::{
     decode_bgra_image, spawn_backend, BackendCommand, BackendEvent, BackendHandle, BackendStatus,
     UpdateState,
 };
-use crate::settings::DesktopSettings;
-use crate::settings_view::{sanitize_clipboard_text, SettingsField};
+use crate::gap_indicator::{render_gap_indicator, GapRenderParams, PREVIEW_CYCLE_SEC};
+use crate::settings::{normalize_hex, AccentPreset, DesktopSettings, LyricsAlignment};
+use crate::settings_view::{sanitize_clipboard_text, SettingsField, SettingsTab};
 use crate::win32_window;
 
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/branding/luckymatch-icon-1024.png");
@@ -42,7 +43,11 @@ pub struct LuckyMatchView {
 
     pub(crate) settings: DesktopSettings,
     pub(crate) settings_open: bool,
+    pub(crate) active_settings_tab: SettingsTab,
     pub(crate) focused_field: Option<SettingsField>,
+    pub(crate) custom_accent_input: String,
+    pub(crate) preview_time_sec: f64,
+    pub(crate) preview_playing: bool,
     pub(crate) spotify_client_id_input: String,
     pub(crate) spotify_client_secret_input: String,
     pub(crate) spicy_lyrics_api_key_input: String,
@@ -76,6 +81,7 @@ pub struct LuckyMatchView {
     accent_rgb: (u8, u8, u8),
 
     visual_focus: f32,
+    gap_open_progress: f32,
     beat_level: f32,
     anim_started_at: Instant,
     pending_seek_candidate: Option<(f64, Instant)>,
@@ -125,6 +131,7 @@ impl LuckyMatchView {
 
         let initial_source = settings.default_source;
         let initial_auto_sync = settings.auto_sync_on_launch;
+        let initial_custom_hex = settings.custom_accent_hex.clone();
 
         Self {
             focus_handle: cx.focus_handle(),
@@ -133,7 +140,11 @@ impl LuckyMatchView {
             app_icon: decode_bgra_image(APP_ICON_PNG),
             settings,
             settings_open: false,
+            active_settings_tab: SettingsTab::Customization,
             focused_field: None,
+            custom_accent_input: initial_custom_hex,
+            preview_time_sec: 0.4,
+            preview_playing: true,
             spotify_client_id_input: String::new(),
             spotify_client_secret_input: String::new(),
             spicy_lyrics_api_key_input: String::new(),
@@ -162,6 +173,7 @@ impl LuckyMatchView {
             cover_url: None,
             accent_rgb: DEFAULT_ACCENT_RGB,
             visual_focus: 0.0,
+            gap_open_progress: 0.0,
             beat_level: 0.0,
             anim_started_at: Instant::now(),
             pending_seek_candidate: None,
@@ -192,7 +204,7 @@ impl LuckyMatchView {
         let _ = self.settings.save();
 
         if let Some(clock) = &mut self.clock {
-            clock.hold_gap_sec = self.settings.hold_gap_sec;
+            clock.hold_gap_sec = self.settings.gap_min_sec;
         }
         self.apply_window_opacity(window);
 
@@ -247,6 +259,7 @@ impl LuckyMatchView {
             SettingsField::SpotifyClientId => &mut self.spotify_client_id_input,
             SettingsField::SpotifyClientSecret => &mut self.spotify_client_secret_input,
             SettingsField::SpicyLyricsApiKey => &mut self.spicy_lyrics_api_key_input,
+            SettingsField::CustomAccentHex => &mut self.custom_accent_input,
         }
     }
 
@@ -258,22 +271,50 @@ impl LuckyMatchView {
             SettingsField::SpicyLyricsApiKey => {
                 self.show_spicy_key = !self.show_spicy_key;
             }
-            SettingsField::SpotifyClientId => {}
+            SettingsField::SpotifyClientId | SettingsField::CustomAccentHex => {}
         }
     }
 
     pub(crate) fn clear_field(&mut self, field: SettingsField) {
         self.field_mut(field).clear();
-        self.credentials_status = None;
+        if field != SettingsField::CustomAccentHex {
+            self.credentials_status = None;
+        }
     }
 
-    pub(crate) fn paste_into_field(&mut self, field: SettingsField, cx: &mut Context<Self>) {
+    pub(crate) fn paste_into_field(
+        &mut self,
+        field: SettingsField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let clean = sanitize_clipboard_text(&text);
             if !clean.is_empty() {
-                self.field_mut(field).push_str(&clean);
-                self.credentials_status = None;
+                if field == SettingsField::CustomAccentHex {
+                    let filtered: String = clean
+                        .chars()
+                        .filter(|c| *c == '#' || c.is_ascii_hexdigit())
+                        .take(7)
+                        .collect();
+                    if !filtered.is_empty() {
+                        self.custom_accent_input = filtered;
+                        self.apply_custom_accent_if_valid(window);
+                    }
+                } else {
+                    self.field_mut(field).push_str(&clean);
+                    self.credentials_status = None;
+                }
             }
+        }
+    }
+
+    fn apply_custom_accent_if_valid(&mut self, window: &mut Window) {
+        if let Some(norm) = normalize_hex(&self.custom_accent_input) {
+            self.update_settings(window, |s| {
+                s.accent_preset = AccentPreset::Custom;
+                s.custom_accent_hex = norm;
+            });
         }
     }
 
@@ -371,10 +412,10 @@ impl LuckyMatchView {
                                     self.pending_seek_candidate = Some((measured, Instant::now()));
                                 }
                             }
-                            existing_clock.hold_gap_sec = self.settings.hold_gap_sec;
+                            existing_clock.hold_gap_sec = self.settings.gap_min_sec;
                         } else {
                             let mut clock = track.clock.clone();
-                            clock.hold_gap_sec = self.settings.hold_gap_sec;
+                            clock.hold_gap_sec = self.settings.gap_min_sec;
                             self.clock = Some(clock);
                             self.pending_seek_candidate = None;
                         }
@@ -382,13 +423,14 @@ impl LuckyMatchView {
                         self.reset_song_end_if_before_trigger();
                     } else {
                         let mut clock = track.clock.clone();
-                        clock.hold_gap_sec = self.settings.hold_gap_sec;
+                        clock.hold_gap_sec = self.settings.gap_min_sec;
                         self.clock = Some(clock);
                         self.track = Some(track);
                         self.lyrics = None;
                         self.cover_image = None;
                         self.cover_url = None;
                         self.visual_focus = 0.0;
+                        self.gap_open_progress = 0.0;
                         self.pending_seek_candidate = None;
                         self.song_end_triggered = false;
                         self.provider_menu_open = false;
@@ -732,7 +774,11 @@ impl LuckyMatchView {
                 } else {
                     self.field_mut(field).pop();
                 }
-                self.credentials_status = None;
+                if field == SettingsField::CustomAccentHex {
+                    self.apply_custom_accent_if_valid(window);
+                } else {
+                    self.credentials_status = None;
+                }
                 cx.notify();
                 return;
             }
@@ -746,12 +792,17 @@ impl LuckyMatchView {
                 return;
             }
             if key == "enter" {
-                self.save_credentials();
+                if field == SettingsField::CustomAccentHex {
+                    self.apply_custom_accent_if_valid(window);
+                    self.focused_field = None;
+                } else {
+                    self.save_credentials();
+                }
                 cx.notify();
                 return;
             }
             if (mods.control || mods.platform) && key.eq_ignore_ascii_case("v") {
-                self.paste_into_field(field, cx);
+                self.paste_into_field(field, window, cx);
                 cx.notify();
                 return;
             }
@@ -761,22 +812,31 @@ impl LuckyMatchView {
                 return;
             }
             if !mods.control && !mods.alt && !mods.platform {
-                if let Some(ch) = &event.keystroke.key_char {
-                    let clean = sanitize_clipboard_text(ch);
-                    if !clean.is_empty() {
-                        self.field_mut(field).push_str(&clean);
-                        self.credentials_status = None;
-                        cx.notify();
-                        return;
-                    }
+                let raw_ch = if let Some(ch) = &event.keystroke.key_char {
+                    sanitize_clipboard_text(ch)
                 } else if key.chars().count() == 1 {
-                    let ch = if mods.shift {
+                    if mods.shift {
                         key.to_uppercase()
                     } else {
                         key.to_string()
-                    };
-                    self.field_mut(field).push_str(&ch);
-                    self.credentials_status = None;
+                    }
+                } else {
+                    String::new()
+                };
+                if !raw_ch.is_empty() {
+                    if field == SettingsField::CustomAccentHex {
+                        for c in raw_ch.chars() {
+                            if (c == '#' || c.is_ascii_hexdigit())
+                                && self.custom_accent_input.chars().count() < 7
+                            {
+                                self.custom_accent_input.push(c);
+                            }
+                        }
+                        self.apply_custom_accent_if_valid(window);
+                    } else {
+                        self.field_mut(field).push_str(&raw_ch);
+                        self.credentials_status = None;
+                    }
                     cx.notify();
                     return;
                 }
@@ -810,11 +870,8 @@ impl LuckyMatchView {
     }
 
     fn effective_accent_rgb(&self) -> (u8, u8, u8) {
-        if self.settings.dynamic_accent {
-            self.accent_rgb
-        } else {
-            DEFAULT_ACCENT_RGB
-        }
+        self.settings
+            .resolve_accent_rgb(self.accent_rgb, DEFAULT_ACCENT_RGB)
     }
 
     pub(crate) fn accent_color(&self, alpha: f32) -> Rgba {
@@ -1655,8 +1712,7 @@ impl LuckyMatchView {
                 .into_any_element();
         };
 
-        let hold_gap = self.settings.hold_gap_sec;
-        let snap = evaluate_lyrics(&res.document, pos_sec, hold_gap);
+        let snap = evaluate_lyrics_with_config(&res.document, pos_sec, self.settings.gap_config());
         let target_focus = snap.focus_index.unwrap_or(0);
 
         let (prev_count, next_count) = if self.compact_mode {
@@ -1671,6 +1727,7 @@ impl LuckyMatchView {
         let end = (target_focus + next_count + 1).min(res.document.lines.len());
 
         let scale = self.settings.font_scale;
+        let center_lyrics = self.settings.lyrics_alignment == LyricsAlignment::Center;
 
         // Subtle animated vertical slide offset around the focus index.
         let focus_delta = (target_focus as f32 - self.visual_focus).clamp(-1.5, 1.5);
@@ -1689,14 +1746,43 @@ impl LuckyMatchView {
             .gap(px((if self.compact_mode { 10.0 } else { 16.0 }) * scale.min(1.15)))
             .mt(slide_offset);
 
-        if snap.in_instrumental_gap && self.settings.show_instrumental_dots {
-            list = list.child(render_instrumental_dots(pos_sec, self.accent_color(0.95)));
-        }
-
         for idx in start..end {
+            if self.settings.gap_indicator_enabled {
+                if let Some(gap) = snap.gap {
+                    if gap.next_line_index == idx && self.gap_open_progress > 0.01 {
+                        let sz = self.settings.gap_size.scale()
+                            * if self.compact_mode { 0.85 } else { 1.0 };
+                        list = list.child(render_gap_indicator(GapRenderParams {
+                            progress: gap.progress,
+                            remaining_sec: gap.remaining_sec,
+                            pos_sec,
+                            open_factor: self.gap_open_progress,
+                            style: self.settings.gap_style,
+                            direction: self.settings.gap_direction,
+                            show_countdown: self.settings.gap_show_countdown,
+                            show_cue: self.settings.gap_show_cue,
+                            warning_pulse: self.settings.gap_warning_pulse,
+                            size_scale: sz,
+                            alignment: self.settings.gap_alignment,
+                            accent: self.accent_color(1.0),
+                            reduce_motion: self.settings.reduce_motion,
+                        }));
+                    }
+                }
+            }
+
             let line = &res.document.lines[idx];
-            let is_active = snap.active_index == Some(idx) && !snap.in_instrumental_gap;
+            let is_active = snap.active_index == Some(idx)
+                && !snap.in_instrumental_gap
+                && !snap.after_last_line;
             let dist = idx.abs_diff(target_focus);
+            let line_align = if center_lyrics {
+                TextAlignMode::Center
+            } else if line.opposite_aligned && !self.compact_mode {
+                TextAlignMode::Right
+            } else {
+                TextAlignMode::Left
+            };
 
             if is_active {
                 let mut active_box = div()
@@ -1705,9 +1791,8 @@ impl LuckyMatchView {
                     .flex()
                     .flex_col()
                     .gap(px(5.0))
-                    .when(line.opposite_aligned && !self.compact_mode, |d| {
-                        d.items_end()
-                    });
+                    .when(line_align == TextAlignMode::Center, |d| d.items_center())
+                    .when(line_align == TextAlignMode::Right, |d| d.items_end());
 
                 let lead_px = (if self.compact_mode { 22.0 } else { 27.0 }) * scale;
                 active_box = active_box.child(render_syllable_line(
@@ -1716,7 +1801,7 @@ impl LuckyMatchView {
                     FontWeight::BOLD,
                     rgb(0xffffff),
                     rgba(0xffffff4d),
-                    line.opposite_aligned && !self.compact_mode,
+                    line_align,
                     true,
                 ));
 
@@ -1729,7 +1814,7 @@ impl LuckyMatchView {
                             FontWeight::SEMIBOLD,
                             rgb(0x9be7ff),
                             rgba(0x9be7ff44),
-                            line.opposite_aligned && !self.compact_mode,
+                            line_align,
                             false,
                         ));
                     }
@@ -1752,9 +1837,8 @@ impl LuckyMatchView {
                         .w_full()
                         .min_w_0()
                         .whitespace_normal()
-                        .when(line.opposite_aligned && !self.compact_mode, |d| {
-                            d.text_right()
-                        })
+                        .when(line_align == TextAlignMode::Center, |d| d.text_center())
+                        .when(line_align == TextAlignMode::Right, |d| d.text_right())
                         .text_size(px(font_px))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(Rgba {
@@ -2049,17 +2133,46 @@ impl Render for LuckyMatchView {
         let pos_sec = self.clock.as_ref().map_or(0.0, |c| c.position_now());
 
         if let (Some(res), Some(_clock)) = (&self.lyrics, &self.clock) {
-            let snap = evaluate_lyrics(&res.document, pos_sec, self.settings.hold_gap_sec);
+            let snap =
+                evaluate_lyrics_with_config(&res.document, pos_sec, self.settings.gap_config());
             let target = snap.focus_index.unwrap_or(0) as f32;
-            let alpha = 1.0 - (-10.0 * dt).exp();
+            let focus_rate = if self.settings.reduce_motion {
+                24.0
+            } else {
+                10.0
+            };
+            let alpha = 1.0 - (-focus_rate * dt).exp();
             self.visual_focus += (target - self.visual_focus) * alpha;
+
+            let gap_target = if snap.gap.is_some() && self.settings.gap_indicator_enabled {
+                1.0f32
+            } else {
+                0.0f32
+            };
+            let gap_rate = if self.settings.reduce_motion {
+                26.0
+            } else {
+                11.0
+            };
+            let gap_alpha = 1.0 - (-gap_rate * dt).exp();
+            self.gap_open_progress += (gap_target - self.gap_open_progress) * gap_alpha;
+        } else {
+            self.gap_open_progress = 0.0;
+        }
+
+        let preview_animating = self.settings_open
+            && self.active_settings_tab == SettingsTab::Customization
+            && self.preview_playing;
+        if preview_animating {
+            self.preview_time_sec = (self.preview_time_sec + dt as f64) % PREVIEW_CYCLE_SEC;
         }
 
         let animate = self.clock.as_ref().is_some_and(|c| !c.is_paused())
             || matches!(
                 self.status,
                 BackendStatus::Capturing { .. } | BackendStatus::Identifying
-            );
+            )
+            || preview_animating;
         if animate {
             window.request_animation_frame();
         }
@@ -2190,13 +2303,20 @@ fn expand_for_wrapping(syllables: &[SyllableProgress]) -> Vec<Vec<SyllableProgre
     groups
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextAlignMode {
+    Left,
+    Center,
+    Right,
+}
+
 fn render_syllable_line(
     syllables: &[SyllableProgress],
     font_px: f32,
     weight: FontWeight,
     lit_color: Rgba,
     unlit_color: Rgba,
-    right_align: bool,
+    align: TextAlignMode,
     lift_active: bool,
 ) -> impl IntoElement {
     let word_groups = expand_for_wrapping(syllables);
@@ -2209,7 +2329,8 @@ fn render_syllable_line(
         .flex_wrap()
         .items_baseline()
         .gap_y(px(2.0))
-        .when(right_align, |d| d.justify_end());
+        .when(align == TextAlignMode::Center, |d| d.justify_center())
+        .when(align == TextAlignMode::Right, |d| d.justify_end());
 
     for (g_idx, group) in word_groups.iter().enumerate() {
         let mr_px = if g_idx + 1 < word_groups.len() {
@@ -2261,22 +2382,6 @@ fn render_syllable_line(
         row = row.child(word_box);
     }
 
-    row
-}
-
-fn render_instrumental_dots(pos_sec: f64, accent: Rgba) -> impl IntoElement {
-    let mut row = div().flex().items_center().gap_2().mb_1();
-    for i in 0..3 {
-        let phase = (pos_sec * 3.5 - i as f64 * 0.9).sin() as f32 * 0.5 + 0.5;
-        let alpha = 0.25 + phase * 0.75;
-        let dot_size = 7.0 + phase * 3.0;
-        row = row.child(
-            div()
-                .size(px(dot_size))
-                .rounded_full()
-                .bg(Rgba { a: alpha, ..accent }),
-        );
-    }
     row
 }
 

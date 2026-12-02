@@ -6,17 +6,27 @@ use luckymatch_core::LyricsSource;
 use crate::app_view::{pill_button, source_label, LuckyMatchView};
 use crate::audio_capture::CaptureSource;
 use crate::backend::UpdateState;
+use crate::gap_indicator::render_customization_preview;
 use crate::settings::{
-    open_folder_in_file_manager, writable_config_path, FONT_SCALE_LARGE, FONT_SCALE_NORMAL,
-    FONT_SCALE_SMALL, FULL_OPACITY_MAX, FULL_OPACITY_MIN, HOLD_GAP_MAX_SEC, HOLD_GAP_MIN_SEC,
-    OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN,
+    open_folder_in_file_manager, parse_hex_rgb, writable_config_path, AccentPreset,
+    FONT_SCALE_LARGE, FONT_SCALE_NORMAL, FONT_SCALE_SMALL, FULL_OPACITY_MAX, FULL_OPACITY_MIN,
+    GAP_MIN_SEC_MAX, GAP_MIN_SEC_MIN, GapAlignment, GapDirection, GapIndicatorStyle, GapSize,
+    LyricsAlignment, OVERLAY_OPACITY_MAX, OVERLAY_OPACITY_MIN,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    Customization,
+    General,
+    Keys,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsField {
     SpotifyClientId,
     SpotifyClientSecret,
     SpicyLyricsApiKey,
+    CustomAccentHex,
 }
 
 impl SettingsField {
@@ -25,6 +35,7 @@ impl SettingsField {
             SettingsField::SpotifyClientId => SettingsField::SpotifyClientSecret,
             SettingsField::SpotifyClientSecret => SettingsField::SpicyLyricsApiKey,
             SettingsField::SpicyLyricsApiKey => SettingsField::SpotifyClientId,
+            SettingsField::CustomAccentHex => SettingsField::CustomAccentHex,
         }
     }
 
@@ -33,6 +44,7 @@ impl SettingsField {
             SettingsField::SpotifyClientId => SettingsField::SpicyLyricsApiKey,
             SettingsField::SpotifyClientSecret => SettingsField::SpotifyClientId,
             SettingsField::SpicyLyricsApiKey => SettingsField::SpotifyClientSecret,
+            SettingsField::CustomAccentHex => SettingsField::CustomAccentHex,
         }
     }
 }
@@ -53,14 +65,7 @@ impl LuckyMatchView {
     pub(crate) fn render_settings_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let accent_bg = self.accent_color(0.26);
         let accent_border = self.accent_color(0.80);
-        let accent_solid = self.accent_color(0.90);
-
-        let config_path_label = writable_config_path().display().to_string();
-        let custom_dir_label = self
-            .custom_dir
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "lyrics_custom".to_string());
+        let accent_solid = self.accent_color(0.92);
 
         div()
             .id("settings-backdrop")
@@ -122,7 +127,40 @@ impl LuckyMatchView {
                         }),
                     )),
             )
-            // Scrollable content body
+            // 3-tab strip
+            .child(
+                div()
+                    .w_full()
+                    .px_5()
+                    .py_2p5()
+                    .border_b_1()
+                    .border_color(rgba(0xffffff10))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children([
+                        (SettingsTab::Customization, "tab-customization", "Customization"),
+                        (SettingsTab::General, "tab-general", "General"),
+                        (SettingsTab::Keys, "tab-keys", "Keys"),
+                    ]
+                    .into_iter()
+                    .map(|(tab, id, label)| {
+                        let active = self.active_settings_tab == tab;
+                        pill_button(
+                            id,
+                            label,
+                            active,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(move |this, _, _, cx| {
+                                this.active_settings_tab = tab;
+                                this.focused_field = None;
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+            // Scrollable tab content body
             .child(
                 div()
                     .id("settings-scroll-body")
@@ -134,161 +172,129 @@ impl LuckyMatchView {
                     .flex()
                     .flex_col()
                     .gap_4()
-                    // Section 1: Credentials
+                    .map(|body| match self.active_settings_tab {
+                        SettingsTab::Customization => {
+                            self.populate_customization_tab(body, accent_bg, accent_border, accent_solid, cx)
+                        }
+                        SettingsTab::General => {
+                            self.populate_general_tab(body, accent_bg, accent_border, cx)
+                        }
+                        SettingsTab::Keys => {
+                            self.populate_keys_tab(body, accent_border, accent_solid, cx)
+                        }
+                    }),
+            )
+    }
+
+    fn populate_customization_tab(
+        &self,
+        body: gpui::Stateful<gpui::Div>,
+        accent_bg: Rgba,
+        accent_border: Rgba,
+        accent_solid: Rgba,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let s = &self.settings;
+
+        body
+            // Card 1: Live Mini-Preview
+            .child(
+                section_card("Live Preview")
                     .child(
-                        section_card("Lyrics & Metadata Keys").child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(self.render_key_input(
-                                    "field-spotify-id",
-                                    "Spotify Client ID",
-                                    "Enter Spotify Client ID...",
-                                    SettingsField::SpotifyClientId,
-                                    &self.spotify_client_id_input,
-                                    false,
-                                    true,
-                                    accent_border,
-                                    cx,
-                                ))
-                                .child(self.render_key_input(
-                                    "field-spotify-secret",
-                                    "Spotify Client Secret",
-                                    "Enter Spotify Client Secret...",
-                                    SettingsField::SpotifyClientSecret,
-                                    &self.spotify_client_secret_input,
-                                    true,
-                                    self.show_spotify_secret,
-                                    accent_border,
-                                    cx,
-                                ))
-                                .child(self.render_key_input(
-                                    "field-spicy-key",
-                                    "Spicy Lyrics API Key",
-                                    "Enter Spicy Lyrics API Key...",
-                                    SettingsField::SpicyLyricsApiKey,
-                                    &self.spicy_lyrics_api_key_input,
-                                    true,
-                                    self.show_spicy_key,
-                                    accent_border,
-                                    cx,
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .pt_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2()
-                                                .child(
-                                                    div()
-                                                        .id("btn-save-keys")
-                                                        .px_3()
-                                                        .py(px(6.0))
-                                                        .rounded_md()
-                                                        .bg(accent_solid)
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .cursor_pointer()
-                                                        .text_xs()
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(rgb(0x070a10))
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.save_credentials();
-                                                            cx.notify();
-                                                        }))
-                                                        .child("Save Keys"),
-                                                )
-                                                .when_some(
-                                                    self.credentials_status.clone(),
-                                                    |d, (msg, is_err)| {
-                                                        d.child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(if is_err {
-                                                                    rgb(0xfca5a5)
-                                                                } else {
-                                                                    rgb(0x4ade80)
-                                                                })
-                                                                .child(msg),
-                                                        )
-                                                    },
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(rgba(0xffffff44))
-                                                .truncate()
-                                                .child(config_path_label),
-                                        ),
-                                ),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(0xffffff66))
+                                    .child("Preview updates live as you customize"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(pill_button(
+                                        "preview-toggle-play",
+                                        if self.preview_playing { "Pause" } else { "Play" },
+                                        false,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.preview_playing = !this.preview_playing;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_button(
+                                        "preview-replay",
+                                        "Replay",
+                                        false,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.preview_time_sec = 0.0;
+                                            this.preview_playing = true;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
                     )
-                    // Section 2: Overlay & Appearance
-                    .child(
-                        section_card("Overlay & Appearance").child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                // Overlay Opacity
-                                .child(self.render_opacity_control(
-                                    "overlay-opacity",
-                                    "Overlay Opacity",
-                                    self.settings.overlay_opacity,
-                                    OVERLAY_OPACITY_MIN,
-                                    OVERLAY_OPACITY_MAX,
-                                    &[0.50, 0.70, 0.85, 1.0],
-                                    true,
-                                    accent_bg,
-                                    accent_border,
-                                    accent_solid,
-                                    cx,
-                                ))
-                                // Full Opacity
-                                .child(self.render_opacity_control(
-                                    "full-opacity",
-                                    "Full Window Opacity",
-                                    self.settings.full_opacity,
-                                    FULL_OPACITY_MIN,
-                                    FULL_OPACITY_MAX,
-                                    &[0.70, 0.85, 0.95, 1.0],
-                                    false,
-                                    accent_bg,
-                                    accent_border,
-                                    accent_solid,
-                                    cx,
-                                ))
-                                // Overlay Previous Lines
+                    .child(render_customization_preview(
+                        &self.settings,
+                        self.preview_time_sec,
+                        accent_solid,
+                    )),
+            )
+            // Card 2: Pause Indicator
+            .child(
+                section_card("Pause Indicator").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.render_toggle_row(
+                            "toggle-gap-enabled",
+                            "Enable Pause Indicator",
+                            "Show visual progress during instrumental breaks",
+                            s.gap_indicator_enabled,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(|this, _, window, cx| {
+                                this.update_settings(window, |cfg| {
+                                    cfg.gap_indicator_enabled = !cfg.gap_indicator_enabled;
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .when(s.gap_indicator_enabled, |col| {
+                            col
+                                // Style
                                 .child(
-                                    setting_row("Overlay Previous Lines", "Lines shown above active lyric")
+                                    setting_row("Indicator Style", "Visual animation during silence")
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .gap_1()
-                                                .children((0usize..=2).map(|n| {
-                                                    let active = self.settings.overlay_prev_lines == n;
-                                                    let id: &'static str = match n {
-                                                        0 => "opt-prev-0",
-                                                        1 => "opt-prev-1",
-                                                        _ => "opt-prev-2",
-                                                    };
+                                                .children([
+                                                    (GapIndicatorStyle::Dots, "gap-style-dots", "Dots"),
+                                                    (GapIndicatorStyle::Wave, "gap-style-wave", "Wave"),
+                                                    (GapIndicatorStyle::Ring, "gap-style-ring", "Ring"),
+                                                    (GapIndicatorStyle::Bar, "gap-style-bar", "Bar"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(style, id, label)| {
                                                     pill_button(
                                                         id,
-                                                        format!("{n}"),
-                                                        active,
+                                                        label,
+                                                        s.gap_style == style,
                                                         accent_bg,
                                                         accent_border,
                                                         cx.listener(move |this, _, window, cx| {
-                                                            this.update_settings(window, |s| {
-                                                                s.overlay_prev_lines = n;
+                                                            this.update_settings(window, |cfg| {
+                                                                cfg.gap_style = style;
                                                             });
                                                             cx.notify();
                                                         }),
@@ -296,430 +302,1024 @@ impl LuckyMatchView {
                                                 })),
                                         ),
                                 )
-                                // Overlay Next Lines
+                                // Direction
                                 .child(
-                                    setting_row("Overlay Upcoming Lines", "Lines shown below active lyric")
+                                    setting_row("Direction", "Fill toward next line or drain down")
                                         .child(
                                             div()
                                                 .flex()
                                                 .items_center()
                                                 .gap_1()
-                                                .children((1usize..=3).map(|n| {
-                                                    let active = self.settings.overlay_next_lines == n;
-                                                    let id: &'static str = match n {
-                                                        1 => "opt-next-1",
-                                                        2 => "opt-next-2",
-                                                        _ => "opt-next-3",
-                                                    };
-                                                    pill_button(
-                                                        id,
-                                                        format!("{n}"),
-                                                        active,
-                                                        accent_bg,
-                                                        accent_border,
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            this.update_settings(window, |s| {
-                                                                s.overlay_next_lines = n;
-                                                            });
-                                                            cx.notify();
-                                                        }),
-                                                    )
-                                                })),
+                                                .child(pill_button(
+                                                    "gap-dir-fill",
+                                                    "Fills up",
+                                                    s.gap_direction == GapDirection::Fill,
+                                                    accent_bg,
+                                                    accent_border,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.update_settings(window, |cfg| {
+                                                            cfg.gap_direction = GapDirection::Fill;
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(pill_button(
+                                                    "gap-dir-empty",
+                                                    "Empties",
+                                                    s.gap_direction == GapDirection::Empty,
+                                                    accent_bg,
+                                                    accent_border,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.update_settings(window, |cfg| {
+                                                            cfg.gap_direction = GapDirection::Empty;
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )),
                                         ),
                                 )
-                                // Lyrics Font Size
-                                .child(
-                                    setting_row(
-                                        "Lyrics Font Size",
-                                        format!("Current scale: {:.2}×", self.settings.font_scale),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(pill_button(
-                                                "opt-font-small",
-                                                "Small",
-                                                (self.settings.font_scale - FONT_SCALE_SMALL).abs()
-                                                    < 0.04,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.font_scale = FONT_SCALE_SMALL;
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(pill_button(
-                                                "opt-font-normal",
-                                                "Normal",
-                                                (self.settings.font_scale - FONT_SCALE_NORMAL).abs()
-                                                    < 0.04,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.font_scale = FONT_SCALE_NORMAL;
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(pill_button(
-                                                "opt-font-large",
-                                                "Large",
-                                                (self.settings.font_scale - FONT_SCALE_LARGE).abs()
-                                                    < 0.04,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.font_scale = FONT_SCALE_LARGE;
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    ),
-                                )
-                                // Toggles
-                                .child(self.render_toggle_row(
-                                    "toggle-bg-vocals",
-                                    "Show Background Vocals",
-                                    "Display secondary harmonies under lead lines",
-                                    self.settings.show_background_vocals,
-                                    accent_bg,
-                                    accent_border,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_settings(window, |s| {
-                                            s.show_background_vocals = !s.show_background_vocals;
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(self.render_toggle_row(
-                                    "toggle-inst-dots",
-                                    "Show Instrumental Dots",
-                                    "Animated dots during instrumental breaks",
-                                    self.settings.show_instrumental_dots,
-                                    accent_bg,
-                                    accent_border,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_settings(window, |s| {
-                                            s.show_instrumental_dots = !s.show_instrumental_dots;
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(self.render_toggle_row(
-                                    "toggle-autohide-ctrl",
-                                    "Auto-hide Overlay Controls",
-                                    "Hide bottom bar in Overlay mode until hovered",
-                                    self.settings.auto_hide_overlay_controls,
-                                    accent_bg,
-                                    accent_border,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_settings(window, |s| {
-                                            s.auto_hide_overlay_controls =
-                                                !s.auto_hide_overlay_controls;
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(self.render_toggle_row(
-                                    "toggle-hide-badges",
-                                    "Hide Overlay Badges",
-                                    "Minimal floating look without source/offset pills",
-                                    self.settings.hide_overlay_badges,
-                                    accent_bg,
-                                    accent_border,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_settings(window, |s| {
-                                            s.hide_overlay_badges = !s.hide_overlay_badges;
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(self.render_toggle_row(
-                                    "toggle-dynamic-accent",
-                                    "Dynamic Album Accent Color",
-                                    "Tint background & highlights from cover art",
-                                    self.settings.dynamic_accent,
-                                    accent_bg,
-                                    accent_border,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_settings(window, |s| {
-                                            s.dynamic_accent = !s.dynamic_accent;
-                                        });
-                                        cx.notify();
-                                    }),
-                                )),
-                        ),
-                    )
-                    // Section 3: Playback & Recognition
-                    .child(
-                        section_card("Playback & Recognition").child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    setting_row(
-                                        "Default Capture Source",
-                                        "Audio input selected on app launch",
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(pill_button(
-                                                "opt-src-loopback",
-                                                "System Audio",
-                                                self.settings.default_source
-                                                    == CaptureSource::Loopback,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.default_source = CaptureSource::Loopback;
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(pill_button(
-                                                "opt-src-mic",
-                                                "Microphone",
-                                                self.settings.default_source == CaptureSource::Mic,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.default_source = CaptureSource::Mic;
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    ),
-                                )
-                                .child(self.render_toggle_row(
-                                    "toggle-autosync-launch",
-                                    "Auto-Sync on Launch",
-                                    "Automatically stay synced & detect next song",
-                                    self.settings.auto_sync_on_launch,
-                                    accent_bg,
-                                    accent_border,
-                                    cx.listener(|this, _, window, cx| {
-                                        this.update_settings(window, |s| {
-                                            s.auto_sync_on_launch = !s.auto_sync_on_launch;
-                                        });
-                                        cx.notify();
-                                    }),
-                                ))
+                                // Minimum Pause
                                 .child(
                                     div()
                                         .flex()
                                         .flex_col()
                                         .gap_1p5()
                                         .child(
-                                            div()
-                                                .text_xs()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(0xf8fafc))
-                                                .child("Preferred Lyrics Provider"),
+                                            setting_row(
+                                                "Minimum Pause",
+                                                "Shortest silence before showing indicator",
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(pill_button(
+                                                        "opt-gap-minus",
+                                                        "-0.5s",
+                                                        false,
+                                                        accent_bg,
+                                                        accent_border,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            this.update_settings(window, |cfg| {
+                                                                cfg.gap_min_sec = (cfg.gap_min_sec
+                                                                    - 0.5)
+                                                                    .clamp(
+                                                                        GAP_MIN_SEC_MIN,
+                                                                        GAP_MIN_SEC_MAX,
+                                                                    );
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .w(px(42.0))
+                                                            .text_center()
+                                                            .text_xs()
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(rgb(0xffffff))
+                                                            .child(format!("{:.1}s", s.gap_min_sec)),
+                                                    )
+                                                    .child(pill_button(
+                                                        "opt-gap-plus",
+                                                        "+0.5s",
+                                                        false,
+                                                        accent_bg,
+                                                        accent_border,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            this.update_settings(window, |cfg| {
+                                                                cfg.gap_min_sec = (cfg.gap_min_sec
+                                                                    + 0.5)
+                                                                    .clamp(
+                                                                        GAP_MIN_SEC_MIN,
+                                                                        GAP_MIN_SEC_MAX,
+                                                                    );
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            ),
                                         )
                                         .child(
                                             div()
                                                 .flex()
-                                                .flex_wrap()
                                                 .items_center()
                                                 .gap_1()
-                                                .children(
-                                                    [
-                                                        ("pref-auto", None),
-                                                        ("pref-spicy", Some(LyricsSource::SpicyLyrics)),
-                                                        ("pref-amll", Some(LyricsSource::Amll)),
-                                                        ("pref-netease", Some(LyricsSource::NetEase)),
-                                                        ("pref-lrclib", Some(LyricsSource::LrcLib)),
-                                                        ("pref-custom", Some(LyricsSource::Custom)),
-                                                    ]
-                                                    .into_iter()
-                                                    .map(|(id, provider)| {
-                                                        let active = self
-                                                            .settings
-                                                            .preferred_lyrics_provider
-                                                            == provider;
-                                                        let label = match provider {
-                                                            None => "Auto (Best)",
-                                                            Some(src) => source_label(src),
-                                                        };
-                                                        pill_button(
-                                                            id,
-                                                            label,
-                                                            active,
-                                                            accent_bg,
-                                                            accent_border,
-                                                            cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.set_preferred_provider(
-                                                                        provider, window,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ),
-                                                        )
+                                                .children([
+                                                    (2.0, "gap-min-2", "2s"),
+                                                    (4.0, "gap-min-4", "4s"),
+                                                    (7.0, "gap-min-7", "7s"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(val, id, label)| {
+                                                    pill_button(
+                                                        id,
+                                                        label,
+                                                        (s.gap_min_sec - val).abs() < 0.05,
+                                                        accent_bg,
+                                                        accent_border,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.update_settings(window, |cfg| {
+                                                                cfg.gap_min_sec = val;
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })),
+                                        ),
+                                )
+                                // Toggles
+                                .child(self.render_toggle_row(
+                                    "toggle-gap-countdown",
+                                    "Countdown Number",
+                                    "Show remaining seconds beside indicator (inside Ring)",
+                                    s.gap_show_countdown,
+                                    accent_bg,
+                                    accent_border,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.update_settings(window, |cfg| {
+                                            cfg.gap_show_countdown = !cfg.gap_show_countdown;
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_toggle_row(
+                                    "toggle-gap-cue",
+                                    "3-2-1 Cue",
+                                    "Bold countdown digits for the final 3 seconds",
+                                    s.gap_show_cue,
+                                    accent_bg,
+                                    accent_border,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.update_settings(window, |cfg| {
+                                            cfg.gap_show_cue = !cfg.gap_show_cue;
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_toggle_row(
+                                    "toggle-gap-intro",
+                                    "Show During Intro",
+                                    "Display indicator before the first lyric line",
+                                    s.gap_show_intro,
+                                    accent_bg,
+                                    accent_border,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.update_settings(window, |cfg| {
+                                            cfg.gap_show_intro = !cfg.gap_show_intro;
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(self.render_toggle_row(
+                                    "toggle-gap-warn",
+                                    "Warning Pulse (Last 1.5s)",
+                                    "Shift to warm amber and gently pulse right before singing",
+                                    s.gap_warning_pulse,
+                                    accent_bg,
+                                    accent_border,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.update_settings(window, |cfg| {
+                                            cfg.gap_warning_pulse = !cfg.gap_warning_pulse;
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                                // Size
+                                .child(
+                                    setting_row("Size", "Scale of the pause indicator")
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .children([
+                                                    (GapSize::Small, "gap-size-s", "S"),
+                                                    (GapSize::Medium, "gap-size-m", "M"),
+                                                    (GapSize::Large, "gap-size-l", "L"),
+                                                ]
+                                                .into_iter()
+                                                .map(|(sz, id, label)| {
+                                                    pill_button(
+                                                        id,
+                                                        label,
+                                                        s.gap_size == sz,
+                                                        accent_bg,
+                                                        accent_border,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.update_settings(window, |cfg| {
+                                                                cfg.gap_size = sz;
+                                                            });
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                })),
+                                        ),
+                                )
+                                // Alignment
+                                .child(
+                                    setting_row("Indicator Alignment", "Horizontal position of pause row")
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_1()
+                                                .child(pill_button(
+                                                    "gap-align-left",
+                                                    "Left",
+                                                    s.gap_alignment == GapAlignment::Left,
+                                                    accent_bg,
+                                                    accent_border,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.update_settings(window, |cfg| {
+                                                            cfg.gap_alignment = GapAlignment::Left;
+                                                        });
+                                                        cx.notify();
                                                     }),
-                                                ),
+                                                ))
+                                                .child(pill_button(
+                                                    "gap-align-center",
+                                                    "Center",
+                                                    s.gap_alignment == GapAlignment::Center,
+                                                    accent_bg,
+                                                    accent_border,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.update_settings(window, |cfg| {
+                                                            cfg.gap_alignment =
+                                                                GapAlignment::Center;
+                                                        });
+                                                        cx.notify();
+                                                    }),
+                                                )),
                                         ),
                                 )
-                                .child(
-                                    setting_row(
-                                        "Instrumental Gap Threshold",
-                                        "Seconds between lines before showing dots",
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1()
-                                            .child(pill_button(
-                                                "opt-gap-minus",
-                                                "-0.5s",
-                                                false,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.hold_gap_sec = (s.hold_gap_sec - 0.5)
-                                                            .clamp(
-                                                                HOLD_GAP_MIN_SEC,
-                                                                HOLD_GAP_MAX_SEC,
-                                                            );
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(
-                                                div()
-                                                    .w(px(46.0))
-                                                    .text_center()
-                                                    .text_xs()
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(rgb(0xffffff))
-                                                    .child(format!(
-                                                        "{:.1}s",
-                                                        self.settings.hold_gap_sec
-                                                    )),
-                                            )
-                                            .child(pill_button(
-                                                "opt-gap-plus",
-                                                "+0.5s",
-                                                false,
-                                                accent_bg,
-                                                accent_border,
-                                                cx.listener(|this, _, window, cx| {
-                                                    this.update_settings(window, |s| {
-                                                        s.hold_gap_sec = (s.hold_gap_sec + 0.5)
-                                                            .clamp(
-                                                                HOLD_GAP_MIN_SEC,
-                                                                HOLD_GAP_MAX_SEC,
-                                                            );
-                                                    });
-                                                    cx.notify();
-                                                }),
-                                            )),
-                                    ),
-                                ),
-                        ),
-                    )
-                    // Section 4: Storage & Updates
-                    .child(
-                        section_card("Storage & Updates").child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap_3()
-                                .child(
-                                    setting_row("Custom Lyrics Folder", custom_dir_label).child(
-                                        pill_button(
-                                            "btn-open-custom-dir",
-                                            "Open Folder",
-                                            false,
-                                            accent_bg,
-                                            accent_border,
-                                            cx.listener(|this, _, _, _| {
-                                                let path = this
-                                                    .custom_dir
-                                                    .clone()
-                                                    .unwrap_or_else(|| "lyrics_custom".into());
-                                                open_folder_in_file_manager(&path);
-                                            }),
-                                        ),
-                                    ),
-                                )
-                                .child(
-                                    setting_row(
-                                        "Lyrics Cache",
-                                        format!(
-                                            "{} cached {} stored locally",
-                                            self.cache_file_count,
-                                            if self.cache_file_count == 1 {
-                                                "file"
-                                            } else {
-                                                "files"
-                                            }
-                                        ),
-                                    )
+                        }),
+                ),
+            )
+            // Card 3: Lyrics & Theme
+            .child(
+                section_card("Lyrics & Theme").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            setting_row(
+                                "Lyrics Font Size",
+                                format!("Current scale: {:.2}×", s.font_scale),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .child(pill_button(
-                                        "btn-clear-cache",
-                                        "Clear Cache",
-                                        false,
+                                        "opt-font-small",
+                                        "Small",
+                                        (s.font_scale - FONT_SCALE_SMALL).abs() < 0.04,
                                         accent_bg,
                                         accent_border,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.clear_lyrics_cache();
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |cfg| {
+                                                cfg.font_scale = FONT_SCALE_SMALL;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_button(
+                                        "opt-font-normal",
+                                        "Normal",
+                                        (s.font_scale - FONT_SCALE_NORMAL).abs() < 0.04,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |cfg| {
+                                                cfg.font_scale = FONT_SCALE_NORMAL;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_button(
+                                        "opt-font-large",
+                                        "Large",
+                                        (s.font_scale - FONT_SCALE_LARGE).abs() < 0.04,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |cfg| {
+                                                cfg.font_scale = FONT_SCALE_LARGE;
+                                            });
                                             cx.notify();
                                         }),
                                     )),
-                                )
+                            ),
+                        )
+                        .child(
+                            setting_row(
+                                "Lyrics Alignment",
+                                "Default keeps duet left/right vocals",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(pill_button(
+                                        "lyrics-align-default",
+                                        "Default (Duets)",
+                                        s.lyrics_alignment == LyricsAlignment::Default,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |cfg| {
+                                                cfg.lyrics_alignment = LyricsAlignment::Default;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_button(
+                                        "lyrics-align-center",
+                                        "Center",
+                                        s.lyrics_alignment == LyricsAlignment::Center,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |cfg| {
+                                                cfg.lyrics_alignment = LyricsAlignment::Center;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(self.render_toggle_row(
+                            "toggle-bg-vocals",
+                            "Show Background Vocals",
+                            "Display secondary harmonies under lead lines",
+                            s.show_background_vocals,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(|this, _, window, cx| {
+                                this.update_settings(window, |cfg| {
+                                    cfg.show_background_vocals = !cfg.show_background_vocals;
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        // Accent Color Picker (Dynamic + 5 Swatches + Custom Hex)
+                        .child(self.render_accent_picker(accent_bg, accent_border, cx))
+                        .child(self.render_toggle_row(
+                            "toggle-reduce-motion",
+                            "Reduce Motion",
+                            "Disable wave bounce, warning pulse & long transitions",
+                            s.reduce_motion,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(|this, _, window, cx| {
+                                this.update_settings(window, |cfg| {
+                                    cfg.reduce_motion = !cfg.reduce_motion;
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                ),
+            )
+            // Card 4: Overlay Window
+            .child(
+                section_card("Overlay Window").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.render_opacity_control(
+                            "overlay-opacity",
+                            "Overlay Opacity",
+                            s.overlay_opacity,
+                            OVERLAY_OPACITY_MIN,
+                            OVERLAY_OPACITY_MAX,
+                            &[0.50, 0.70, 0.85, 1.0],
+                            true,
+                            accent_bg,
+                            accent_border,
+                            accent_solid,
+                            cx,
+                        ))
+                        .child(self.render_opacity_control(
+                            "full-opacity",
+                            "Full Window Opacity",
+                            s.full_opacity,
+                            FULL_OPACITY_MIN,
+                            FULL_OPACITY_MAX,
+                            &[0.70, 0.85, 0.95, 1.0],
+                            false,
+                            accent_bg,
+                            accent_border,
+                            accent_solid,
+                            cx,
+                        ))
+                        .child(
+                            setting_row("Overlay Previous Lines", "Lines shown above active lyric")
                                 .child(
-                                    setting_row(
-                                        format!("LuckyMatch v{}", env!("CARGO_PKG_VERSION")),
-                                        self.update_status_description(),
-                                    )
-                                    .child(match &self.update_state {
-                                        UpdateState::Available(info) => {
-                                            let rel = info.clone();
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children((0usize..=2).map(|n| {
+                                            let active = s.overlay_prev_lines == n;
+                                            let id: &'static str = match n {
+                                                0 => "opt-prev-0",
+                                                1 => "opt-prev-1",
+                                                _ => "opt-prev-2",
+                                            };
                                             pill_button(
-                                                "settings-install-update",
-                                                format!("Install v{}", info.version),
-                                                true,
+                                                id,
+                                                format!("{n}"),
+                                                active,
                                                 accent_bg,
                                                 accent_border,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    this.install_update(rel.clone());
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.update_settings(window, |cfg| {
+                                                        cfg.overlay_prev_lines = n;
+                                                    });
                                                     cx.notify();
                                                 }),
                                             )
-                                            .into_any_element()
-                                        }
-                                        _ => pill_button(
-                                            "settings-check-updates",
-                                            "Check for Updates",
-                                            false,
-                                            accent_bg,
-                                            accent_border,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.check_for_updates();
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .into_any_element(),
-                                    }),
+                                        })),
                                 ),
-                        ),
+                        )
+                        .child(
+                            setting_row("Overlay Upcoming Lines", "Lines shown below active lyric")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children((1usize..=3).map(|n| {
+                                            let active = s.overlay_next_lines == n;
+                                            let id: &'static str = match n {
+                                                1 => "opt-next-1",
+                                                2 => "opt-next-2",
+                                                _ => "opt-next-3",
+                                            };
+                                            pill_button(
+                                                id,
+                                                format!("{n}"),
+                                                active,
+                                                accent_bg,
+                                                accent_border,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.update_settings(window, |cfg| {
+                                                        cfg.overlay_next_lines = n;
+                                                    });
+                                                    cx.notify();
+                                                }),
+                                            )
+                                        })),
+                                ),
+                        )
+                        .child(self.render_toggle_row(
+                            "toggle-autohide-ctrl",
+                            "Auto-hide Overlay Controls",
+                            "Hide bottom bar in Overlay mode until hovered",
+                            s.auto_hide_overlay_controls,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(|this, _, window, cx| {
+                                this.update_settings(window, |cfg| {
+                                    cfg.auto_hide_overlay_controls =
+                                        !cfg.auto_hide_overlay_controls;
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(self.render_toggle_row(
+                            "toggle-hide-badges",
+                            "Hide Overlay Badges",
+                            "Minimal floating look without source/offset pills",
+                            s.hide_overlay_badges,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(|this, _, window, cx| {
+                                this.update_settings(window, |cfg| {
+                                    cfg.hide_overlay_badges = !cfg.hide_overlay_badges;
+                                });
+                                cx.notify();
+                            }),
+                        )),
+                ),
+            )
+    }
+
+    fn render_accent_picker(
+        &self,
+        accent_bg: Rgba,
+        accent_border: Rgba,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let s = &self.settings;
+        let is_custom = s.accent_preset == AccentPreset::Custom;
+        let is_focused = self.focused_field == Some(SettingsField::CustomAccentHex);
+        let custom_preview = parse_hex_rgb(&self.custom_accent_input)
+            .or_else(|| parse_hex_rgb(&s.custom_accent_hex))
+            .map(|(r, g, b)| Rgba {
+                r: r as f32 / 255.0,
+                g: g as f32 / 255.0,
+                b: b as f32 / 255.0,
+                a: 1.0,
+            })
+            .unwrap_or(rgb(0x7c5cff).into());
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(0xf8fafc))
+                                    .child("Accent Color"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(0xffffff66))
+                                    .child("Album-reactive dynamic color or fixed swatch"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(pill_button(
+                                "accent-dynamic",
+                                "Dynamic",
+                                s.accent_preset == AccentPreset::Dynamic,
+                                accent_bg,
+                                accent_border,
+                                cx.listener(|this, _, window, cx| {
+                                    this.update_settings(window, |cfg| {
+                                        cfg.accent_preset = AccentPreset::Dynamic;
+                                    });
+                                    cx.notify();
+                                }),
+                            ))
+                            .children(AccentPreset::FIXED_SWATCHES.iter().enumerate().map(
+                                |(idx, (preset, name, (r, g, b)))| {
+                                    let active = s.accent_preset == *preset;
+                                    let swatch_col = Rgba {
+                                        r: *r as f32 / 255.0,
+                                        g: *g as f32 / 255.0,
+                                        b: *b as f32 / 255.0,
+                                        a: 1.0,
+                                    };
+                                    let id = SharedString::from(format!("accent-swatch-{idx}"));
+                                    let preset_val = *preset;
+                                    div()
+                                        .id(id)
+                                        .size(px(22.0))
+                                        .rounded_full()
+                                        .bg(swatch_col)
+                                        .border_2()
+                                        .border_color(if active {
+                                            rgb(0xffffff)
+                                        } else {
+                                            rgba(0xffffff22)
+                                        })
+                                        .cursor_pointer()
+                                        .hover(|st| st.opacity(0.9))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            let _ = name;
+                                            this.update_settings(window, |cfg| {
+                                                cfg.accent_preset = preset_val;
+                                            });
+                                            cx.notify();
+                                        }))
+                                },
+                            ))
+                            .child(pill_button(
+                                "accent-custom",
+                                "Custom",
+                                is_custom,
+                                accent_bg,
+                                accent_border,
+                                cx.listener(|this, _, window, cx| {
+                                    this.update_settings(window, |cfg| {
+                                        cfg.accent_preset = AccentPreset::Custom;
+                                    });
+                                    cx.notify();
+                                }),
+                            )),
                     ),
             )
+            .when(is_custom, |d| {
+                let valid = parse_hex_rgb(&self.custom_accent_input).is_some();
+                let display = if self.custom_accent_input.is_empty() {
+                    if is_focused {
+                        "|".to_string()
+                    } else {
+                        "#7C5CFF".to_string()
+                    }
+                } else if is_focused {
+                    format!("{}|", self.custom_accent_input)
+                } else {
+                    self.custom_accent_input.clone()
+                };
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(
+                            div()
+                                .size(px(20.0))
+                                .rounded_full()
+                                .bg(custom_preview)
+                                .border_1()
+                                .border_color(rgba(0xffffff44)),
+                        )
+                        .child(
+                            div()
+                                .id("field-custom-hex")
+                                .flex_1()
+                                .px_2p5()
+                                .py(px(6.0))
+                                .rounded_md()
+                                .bg(if is_focused {
+                                    rgba(0x0f172aff)
+                                } else {
+                                    rgba(0x05080fcc)
+                                })
+                                .border_1()
+                                .border_color(if is_focused {
+                                    accent_border
+                                } else if !valid && !self.custom_accent_input.is_empty() {
+                                    rgb(0xf87171).into()
+                                } else {
+                                    rgba(0xffffff1a)
+                                })
+                                .cursor_text()
+                                .text_xs()
+                                .text_color(if self.custom_accent_input.is_empty() && !is_focused {
+                                    rgba(0xffffff44)
+                                } else {
+                                    rgb(0xf8fafc)
+                                })
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.focused_field = Some(SettingsField::CustomAccentHex);
+                                        window.focus(&this.focus_handle);
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(display),
+                        )
+                        .child(mini_action_btn(
+                            "paste-custom-hex",
+                            "Paste",
+                            cx.listener(|this, _, window, cx| {
+                                this.focused_field = Some(SettingsField::CustomAccentHex);
+                                this.paste_into_field(SettingsField::CustomAccentHex, window, cx);
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+    }
+
+    fn populate_general_tab(
+        &self,
+        body: gpui::Stateful<gpui::Div>,
+        accent_bg: Rgba,
+        accent_border: Rgba,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let custom_dir_label = self
+            .custom_dir
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "lyrics_custom".to_string());
+
+        body
+            .child(
+                section_card("Playback & Recognition").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            setting_row(
+                                "Default Capture Source",
+                                "Audio input selected on app launch",
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(pill_button(
+                                        "opt-src-loopback",
+                                        "System Audio",
+                                        self.settings.default_source == CaptureSource::Loopback,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |s| {
+                                                s.default_source = CaptureSource::Loopback;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(pill_button(
+                                        "opt-src-mic",
+                                        "Microphone",
+                                        self.settings.default_source == CaptureSource::Mic,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.update_settings(window, |s| {
+                                                s.default_source = CaptureSource::Mic;
+                                            });
+                                            cx.notify();
+                                        }),
+                                    )),
+                            ),
+                        )
+                        .child(self.render_toggle_row(
+                            "toggle-autosync-launch",
+                            "Auto-Sync on Launch",
+                            "Automatically stay synced & detect next song",
+                            self.settings.auto_sync_on_launch,
+                            accent_bg,
+                            accent_border,
+                            cx.listener(|this, _, window, cx| {
+                                this.update_settings(window, |s| {
+                                    s.auto_sync_on_launch = !s.auto_sync_on_launch;
+                                });
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1p5()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(0xf8fafc))
+                                        .child("Preferred Lyrics Provider"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(
+                                            [
+                                                ("pref-auto", None),
+                                                ("pref-spicy", Some(LyricsSource::SpicyLyrics)),
+                                                ("pref-amll", Some(LyricsSource::Amll)),
+                                                ("pref-netease", Some(LyricsSource::NetEase)),
+                                                ("pref-lrclib", Some(LyricsSource::LrcLib)),
+                                                ("pref-custom", Some(LyricsSource::Custom)),
+                                            ]
+                                            .into_iter()
+                                            .map(|(id, provider)| {
+                                                let active = self.settings.preferred_lyrics_provider
+                                                    == provider;
+                                                let label = match provider {
+                                                    None => "Auto (Best)",
+                                                    Some(src) => source_label(src),
+                                                };
+                                                pill_button(
+                                                    id,
+                                                    label,
+                                                    active,
+                                                    accent_bg,
+                                                    accent_border,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.set_preferred_provider(
+                                                            provider, window,
+                                                        );
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                            }),
+                                        ),
+                                ),
+                        ),
+                ),
+            )
+            .child(
+                section_card("Storage & Updates").child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(
+                            setting_row("Custom Lyrics Folder", custom_dir_label).child(
+                                pill_button(
+                                    "btn-open-custom-dir",
+                                    "Open Folder",
+                                    false,
+                                    accent_bg,
+                                    accent_border,
+                                    cx.listener(|this, _, _, _| {
+                                        let path = this
+                                            .custom_dir
+                                            .clone()
+                                            .unwrap_or_else(|| "lyrics_custom".into());
+                                        open_folder_in_file_manager(&path);
+                                    }),
+                                ),
+                            ),
+                        )
+                        .child(
+                            setting_row(
+                                "Lyrics Cache",
+                                format!(
+                                    "{} cached {} stored locally",
+                                    self.cache_file_count,
+                                    if self.cache_file_count == 1 {
+                                        "file"
+                                    } else {
+                                        "files"
+                                    }
+                                ),
+                            )
+                            .child(pill_button(
+                                "btn-clear-cache",
+                                "Clear Cache",
+                                false,
+                                accent_bg,
+                                accent_border,
+                                cx.listener(|this, _, _, cx| {
+                                    this.clear_lyrics_cache();
+                                    cx.notify();
+                                }),
+                            )),
+                        )
+                        .child(
+                            setting_row(
+                                format!("LuckyMatch v{}", env!("CARGO_PKG_VERSION")),
+                                self.update_status_description(),
+                            )
+                            .child(match &self.update_state {
+                                UpdateState::Available(info) => {
+                                    let rel = info.clone();
+                                    pill_button(
+                                        "settings-install-update",
+                                        format!("Install v{}", info.version),
+                                        true,
+                                        accent_bg,
+                                        accent_border,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.install_update(rel.clone());
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .into_any_element()
+                                }
+                                _ => pill_button(
+                                    "settings-check-updates",
+                                    "Check for Updates",
+                                    false,
+                                    accent_bg,
+                                    accent_border,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.check_for_updates();
+                                        cx.notify();
+                                    }),
+                                )
+                                .into_any_element(),
+                            }),
+                        ),
+                ),
+            )
+    }
+
+    fn populate_keys_tab(
+        &self,
+        body: gpui::Stateful<gpui::Div>,
+        accent_border: Rgba,
+        accent_solid: Rgba,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let config_path_label = writable_config_path().display().to_string();
+
+        body.child(
+            section_card("Lyrics & Metadata Keys").child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(self.render_key_input(
+                        "field-spotify-id",
+                        "Spotify Client ID",
+                        "Enter Spotify Client ID...",
+                        SettingsField::SpotifyClientId,
+                        &self.spotify_client_id_input,
+                        false,
+                        true,
+                        accent_border,
+                        cx,
+                    ))
+                    .child(self.render_key_input(
+                        "field-spotify-secret",
+                        "Spotify Client Secret",
+                        "Enter Spotify Client Secret...",
+                        SettingsField::SpotifyClientSecret,
+                        &self.spotify_client_secret_input,
+                        true,
+                        self.show_spotify_secret,
+                        accent_border,
+                        cx,
+                    ))
+                    .child(self.render_key_input(
+                        "field-spicy-key",
+                        "Spicy Lyrics API Key",
+                        "Enter Spicy Lyrics API Key...",
+                        SettingsField::SpicyLyricsApiKey,
+                        &self.spicy_lyrics_api_key_input,
+                        true,
+                        self.show_spicy_key,
+                        accent_border,
+                        cx,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("btn-save-keys")
+                                            .px_3()
+                                            .py(px(6.0))
+                                            .rounded_md()
+                                            .bg(accent_solid)
+                                            .hover(|s| s.opacity(0.9))
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(rgb(0x070a10))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_credentials();
+                                                cx.notify();
+                                            }))
+                                            .child("Save Keys"),
+                                    )
+                                    .when_some(
+                                        self.credentials_status.clone(),
+                                        |d, (msg, is_err)| {
+                                            d.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(if is_err {
+                                                        rgb(0xfca5a5)
+                                                    } else {
+                                                        rgb(0x4ade80)
+                                                    })
+                                                    .child(msg),
+                                            )
+                                        },
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgba(0xffffff44))
+                                    .truncate()
+                                    .child(config_path_label),
+                            ),
+                    ),
+            ),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -761,16 +1361,19 @@ impl LuckyMatchView {
             SettingsField::SpotifyClientId => "paste-spotify-id",
             SettingsField::SpotifyClientSecret => "paste-spotify-secret",
             SettingsField::SpicyLyricsApiKey => "paste-spicy-key",
+            SettingsField::CustomAccentHex => "paste-custom-hex",
         };
         let clear_id: &'static str = match field {
             SettingsField::SpotifyClientId => "clear-spotify-id",
             SettingsField::SpotifyClientSecret => "clear-spotify-secret",
             SettingsField::SpicyLyricsApiKey => "clear-spicy-key",
+            SettingsField::CustomAccentHex => "clear-custom-hex",
         };
         let reveal_id: &'static str = match field {
             SettingsField::SpotifyClientId => "reveal-spotify-id",
             SettingsField::SpotifyClientSecret => "reveal-spotify-secret",
             SettingsField::SpicyLyricsApiKey => "reveal-spicy-key",
+            SettingsField::CustomAccentHex => "reveal-custom-hex",
         };
 
         div()
@@ -807,9 +1410,9 @@ impl LuckyMatchView {
                             .child(mini_action_btn(
                                 paste_id,
                                 "Paste",
-                                cx.listener(move |this, _, _, cx| {
+                                cx.listener(move |this, _, window, cx| {
                                     this.focused_field = Some(field);
-                                    this.paste_into_field(field, cx);
+                                    this.paste_into_field(field, window, cx);
                                     cx.notify();
                                 }),
                             ))
@@ -1158,5 +1761,9 @@ mod tests {
         assert_eq!(f.next().next(), SettingsField::SpicyLyricsApiKey);
         assert_eq!(f.next().next().next(), SettingsField::SpotifyClientId);
         assert_eq!(f.prev(), SettingsField::SpicyLyricsApiKey);
+        assert_eq!(
+            SettingsField::CustomAccentHex.next(),
+            SettingsField::CustomAccentHex
+        );
     }
 }

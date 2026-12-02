@@ -2,9 +2,13 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use crate::lyrics::model::{LyricsDocument, LyricsLine, VocalTrack};
+use crate::lyrics::model::{LyricsDocument, LyricsKind, LyricsLine, VocalTrack};
 
 pub const DEFAULT_HOLD_GAP_SEC: f64 = 2.5;
+pub const DEFAULT_MIN_GAP_SEC: f64 = 4.0;
+pub const GAP_LEAD_IN_SEC: f64 = 0.5;
+pub const GAP_WARNING_SEC: f64 = 1.5;
+pub const GAP_CUE_SEC: f64 = 3.0;
 pub const SONG_END_DURATION_BUFFER_SEC: f64 = 1.5;
 pub const SONG_END_LYRICS_BUFFER_SEC: f64 = 4.0;
 
@@ -120,12 +124,48 @@ pub struct SyllableProgress {
     pub is_part_of_word: bool,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum GapKind {
+    Intro,
+    Interlude,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct GapConfig {
+    pub min_gap_sec: f64,
+    pub show_intro: bool,
+    pub lead_in_sec: f64,
+}
+
+impl Default for GapConfig {
+    fn default() -> Self {
+        Self {
+            min_gap_sec: DEFAULT_MIN_GAP_SEC,
+            show_intro: true,
+            lead_in_sec: GAP_LEAD_IN_SEC,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ActiveGap {
+    pub kind: GapKind,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub raw_duration_sec: f64,
+    pub progress: f64,
+    pub remaining_sec: f64,
+    pub next_line_index: usize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SyncSnapshot {
     pub position_sec: f64,
     pub active_index: Option<usize>,
     pub focus_index: Option<usize>,
     pub in_instrumental_gap: bool,
+    pub gap: Option<ActiveGap>,
+    pub after_last_line: bool,
     pub lead_syllables: Vec<SyllableProgress>,
     pub background_lines: Vec<Vec<SyllableProgress>>,
 }
@@ -136,16 +176,59 @@ pub fn evaluate_lyrics(
     pos_sec: f64,
     hold_gap_sec: f64,
 ) -> SyncSnapshot {
+    evaluate_lyrics_with_config(
+        doc,
+        pos_sec,
+        GapConfig {
+            min_gap_sec: hold_gap_sec,
+            show_intro: true,
+            lead_in_sec: GAP_LEAD_IN_SEC,
+        },
+    )
+}
+
+/// Evaluate active line, structured gap progress, and per-syllable fill progress at `pos_sec`.
+pub fn evaluate_lyrics_with_config(
+    doc: &LyricsDocument,
+    pos_sec: f64,
+    config: GapConfig,
+) -> SyncSnapshot {
     if doc.lines.is_empty() {
         return SyncSnapshot {
             position_sec: pos_sec,
             active_index: None,
             focus_index: None,
-            in_instrumental_gap: true,
+            in_instrumental_gap: false,
+            gap: None,
+            after_last_line: false,
             lead_syllables: Vec::new(),
             background_lines: Vec::new(),
         };
     }
+
+    if doc.kind == LyricsKind::Static {
+        return SyncSnapshot {
+            position_sec: pos_sec,
+            active_index: None,
+            focus_index: Some(0),
+            in_instrumental_gap: false,
+            gap: None,
+            after_last_line: false,
+            lead_syllables: Vec::new(),
+            background_lines: Vec::new(),
+        };
+    }
+
+    let min_gap = if config.min_gap_sec.is_finite() {
+        config.min_gap_sec.max(0.5)
+    } else {
+        DEFAULT_MIN_GAP_SEC
+    };
+    let lead_in = if config.lead_in_sec.is_finite() {
+        config.lead_in_sec.max(0.0)
+    } else {
+        GAP_LEAD_IN_SEC
+    };
 
     let mut active_index: Option<usize> = None;
     for (idx, line) in doc.lines.iter().enumerate() {
@@ -156,21 +239,70 @@ pub fn evaluate_lyrics(
         }
     }
 
-    let in_instrumental_gap = match active_index {
-        None => true,
-        Some(idx) => pos_sec > effective_line_end(&doc.lines[idx]) + hold_gap_sec,
-    };
+    let mut gap: Option<ActiveGap> = None;
+    let mut after_last_line = false;
+    let focus_index: Option<usize>;
 
-    let focus_index = if in_instrumental_gap {
-        match active_index {
-            None => Some(0),
-            Some(idx) => Some((idx + 1).min(doc.lines.len() - 1)),
+    match active_index {
+        None => {
+            let first_start = doc.lines[0].start_time;
+            if config.show_intro
+                && first_start.is_finite()
+                && first_start >= min_gap
+                && pos_sec < first_start
+            {
+                let progress = (pos_sec / first_start).clamp(0.0, 1.0);
+                let remaining_sec = (first_start - pos_sec).max(0.0);
+                gap = Some(ActiveGap {
+                    kind: GapKind::Intro,
+                    start_sec: 0.0,
+                    end_sec: first_start,
+                    raw_duration_sec: first_start,
+                    progress,
+                    remaining_sec,
+                    next_line_index: 0,
+                });
+            }
+            focus_index = Some(0);
         }
-    } else {
-        active_index
-    };
+        Some(idx) if idx + 1 < doc.lines.len() => {
+            let prev_end = effective_line_end(&doc.lines[idx]);
+            let next_start = doc.lines[idx + 1].start_time;
+            let raw_gap = next_start - prev_end;
+            if raw_gap.is_finite() && raw_gap >= min_gap {
+                let eff_lead = lead_in.min((raw_gap * 0.25).max(0.0));
+                let gap_start = prev_end + eff_lead;
+                if pos_sec >= gap_start && pos_sec < next_start && next_start > gap_start {
+                    let progress =
+                        ((pos_sec - gap_start) / (next_start - gap_start)).clamp(0.0, 1.0);
+                    let remaining_sec = (next_start - pos_sec).max(0.0);
+                    gap = Some(ActiveGap {
+                        kind: GapKind::Interlude,
+                        start_sec: gap_start,
+                        end_sec: next_start,
+                        raw_duration_sec: raw_gap,
+                        progress,
+                        remaining_sec,
+                        next_line_index: idx + 1,
+                    });
+                    focus_index = Some(idx + 1);
+                } else {
+                    focus_index = Some(idx);
+                }
+            } else {
+                focus_index = Some(idx);
+            }
+        }
+        Some(last) => {
+            let last_end = effective_line_end(&doc.lines[last]);
+            after_last_line = pos_sec > last_end + lead_in;
+            focus_index = Some(last);
+        }
+    }
 
-    let (lead_syllables, background_lines) = if !in_instrumental_gap {
+    let in_instrumental_gap = gap.is_some();
+
+    let (lead_syllables, background_lines) = if gap.is_none() && !after_last_line {
         if let Some(idx) = active_index {
             let line = &doc.lines[idx];
             (
@@ -192,6 +324,8 @@ pub fn evaluate_lyrics(
         active_index,
         focus_index,
         in_instrumental_gap,
+        gap,
+        after_last_line,
         lead_syllables,
         background_lines,
     }
@@ -315,6 +449,110 @@ mod tests {
         let gap = evaluate_lyrics(&doc, 15.0, DEFAULT_HOLD_GAP_SEC);
         assert!(gap.in_instrumental_gap);
         assert_eq!(gap.focus_index, Some(1));
+    }
+
+    #[test]
+    fn evaluates_structured_gap_intro_interlude_outro_and_edge_cases() {
+        let doc = LyricsDocument {
+            kind: LyricsKind::Line,
+            song_writers: vec![],
+            lines: vec![
+                LyricsLine {
+                    start_time: 8.0,
+                    end_time: 12.0,
+                    opposite_aligned: false,
+                    lead: VocalTrack {
+                        start_time: 8.0,
+                        end_time: 12.0,
+                        syllables: vec![],
+                    },
+                    background: vec![],
+                    text: "Line 1".into(),
+                    transliterated_text: None,
+                },
+                LyricsLine {
+                    start_time: 14.0, // 2.0s gap (< 4.0s default)
+                    end_time: 18.0,
+                    opposite_aligned: false,
+                    lead: VocalTrack {
+                        start_time: 14.0,
+                        end_time: 18.0,
+                        syllables: vec![],
+                    },
+                    background: vec![],
+                    text: "Line 2".into(),
+                    transliterated_text: None,
+                },
+                LyricsLine {
+                    start_time: 26.5, // 8.5s gap (>= 4.0s)
+                    end_time: 30.0,
+                    opposite_aligned: false,
+                    lead: VocalTrack {
+                        start_time: 26.5,
+                        end_time: 30.0,
+                        syllables: vec![],
+                    },
+                    background: vec![],
+                    text: "Line 3".into(),
+                    transliterated_text: None,
+                },
+            ],
+        };
+
+        let cfg = GapConfig::default(); // min 4.0, show_intro true, lead_in 0.5
+
+        // Intro shown when enabled and >= min_gap_sec
+        let intro = evaluate_lyrics_with_config(&doc, 4.0, cfg);
+        let g = intro.gap.expect("intro gap");
+        assert_eq!(g.kind, GapKind::Intro);
+        assert_eq!(g.next_line_index, 0);
+        assert!((g.progress - 0.5).abs() < 1e-6);
+        assert!((g.remaining_sec - 4.0).abs() < 1e-6);
+
+        // Intro hidden when show_intro = false
+        let no_intro = evaluate_lyrics_with_config(
+            &doc,
+            4.0,
+            GapConfig {
+                show_intro: false,
+                ..cfg
+            },
+        );
+        assert!(no_intro.gap.is_none());
+        assert!(!no_intro.in_instrumental_gap);
+        assert_eq!(no_intro.focus_index, Some(0));
+
+        // Short gap (2.0s < 4.0s) stays held without gap
+        let short_gap = evaluate_lyrics_with_config(&doc, 13.0, cfg);
+        assert!(short_gap.gap.is_none());
+        assert_eq!(short_gap.focus_index, Some(0));
+
+        // Lead-in grace period [18.0, 18.5) holds line 1 cleanly
+        let lead_in = evaluate_lyrics_with_config(&doc, 18.25, cfg);
+        assert!(lead_in.gap.is_none());
+        assert_eq!(lead_in.focus_index, Some(1));
+
+        // Mid interlude gap [18.5, 26.5] (8.0s span) at 22.5s -> 50% progress, 4.0s remaining
+        let mid_gap = evaluate_lyrics_with_config(&doc, 22.5, cfg);
+        let ig = mid_gap.gap.expect("interlude gap");
+        assert_eq!(ig.kind, GapKind::Interlude);
+        assert_eq!(ig.next_line_index, 2);
+        assert!((ig.progress - 0.5).abs() < 1e-6);
+        assert!((ig.remaining_sec - 4.0).abs() < 1e-6);
+        assert_eq!(mid_gap.focus_index, Some(2));
+
+        // Outro after last line sets after_last_line = true and gap = None
+        let outro = evaluate_lyrics_with_config(&doc, 32.0, cfg);
+        assert!(outro.gap.is_none());
+        assert!(!outro.in_instrumental_gap);
+        assert!(outro.after_last_line);
+
+        // Static lyrics never produce a gap
+        let mut static_doc = doc.clone();
+        static_doc.kind = LyricsKind::Static;
+        let stat = evaluate_lyrics_with_config(&static_doc, 4.0, cfg);
+        assert!(stat.gap.is_none());
+        assert!(!stat.in_instrumental_gap);
     }
 
     #[test]

@@ -27,6 +27,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import uniffi.luckymatch_ffi.FfiException
+import uniffi.luckymatch_ffi.FfiLyricsDocument
 import uniffi.luckymatch_ffi.FfiLyricsKind
 import uniffi.luckymatch_ffi.FfiLyricsResult
 import uniffi.luckymatch_ffi.FfiLyricsSource
@@ -134,6 +135,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
             source = initialSettings.defaultSource,
             autoSync = initialSettings.autoSyncDefault,
             selectedLyricsSource = initialSettings.preferredLyricsSource,
+            accentColor = initialSettings.resolveAccentColor(null, DEFAULT_ACCENT_COLOR),
             credentials = store.load(),
             settings = initialSettings,
             lyricsCacheCount = countCacheFiles(),
@@ -249,17 +251,19 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { it.copy(credentials = creds) }
     }
 
+    private fun evaluateDoc(
+        doc: FfiLyricsDocument,
+        posSec: Double,
+        settings: AppSettings,
+    ): FfiSyncSnapshot = client.evaluateSyncWithConfig(doc, posSec, settings.toFfiGapConfig())
+
     fun updateSettings(settings: AppSettings) {
         val normalized = settings.normalized()
         settingsStore.save(normalized)
         _uiState.update { state ->
             val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
-            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, normalized.holdGapSec) }
-            val nextAccent = when {
-                !normalized.dynamicAccent -> DEFAULT_ACCENT_COLOR
-                !state.settings.dynamicAccent -> lastExtractedAccentColor ?: DEFAULT_ACCENT_COLOR
-                else -> state.accentColor
-            }
+            val snap = state.lyrics?.document?.let { evaluateDoc(it, pos, normalized) }
+            val nextAccent = normalized.resolveAccentColor(lastExtractedAccentColor, DEFAULT_ACCENT_COLOR)
             state.copy(
                 settings = normalized,
                 accentColor = nextAccent,
@@ -297,7 +301,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
             }
             if (best != null) {
                 val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
-                val snap = client.evaluateSync(best.document, pos, state.settings.holdGapSec)
+                val snap = evaluateDoc(best.document, pos, state.settings)
                 _uiState.update { cur ->
                     if (cur.track != null && isSameTrack(cur.track, track)) {
                         cur.copy(
@@ -350,7 +354,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
                         val chosen = updatedCache.values.maxByOrNull { lyricsQualityScore(it) } ?: fetched
                         appliedLyrics = chosen
                         if (chosen != null) {
-                            val snap = client.evaluateSync(chosen.document, latestPos, cur.settings.holdGapSec)
+                            val snap = evaluateDoc(chosen.document, latestPos, cur.settings)
                             cur.copy(
                                 selectedLyricsSource = null,
                                 lyrics = chosen,
@@ -382,7 +386,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         val cached = state.cachedLyricsBySource[source]
         if (cached != null) {
             val pos = clock?.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec) ?: state.currentPosSec
-            val snap = client.evaluateSync(cached.document, pos, state.settings.holdGapSec)
+            val snap = evaluateDoc(cached.document, pos, state.settings)
             _uiState.update { cur ->
                 if (cur.track != null && isSameTrack(cur.track, track)) {
                     cur.copy(
@@ -424,7 +428,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
             val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec)
                 ?: latestState.currentPosSec
             val snap = fetched?.document?.let {
-                client.evaluateSync(it, latestPos, latestState.settings.holdGapSec)
+                evaluateDoc(it, latestPos, latestState.settings)
             }
             _uiState.update { cur ->
                 if (cur.track != null && isSameTrack(cur.track, track)) {
@@ -562,7 +566,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         _uiState.update { state ->
             val nextOffset = state.manualOffsetSec + deltaSec
             val pos = clock?.positionAt(SystemClock.elapsedRealtime(), nextOffset) ?: state.currentPosSec
-            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, state.settings.holdGapSec) }
+            val snap = state.lyrics?.document?.let { evaluateDoc(it, pos, state.settings) }
             state.copy(
                 manualOffsetSec = nextOffset,
                 currentPosSec = pos,
@@ -575,7 +579,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     fun resetOffset() {
         _uiState.update { state ->
             val pos = clock?.positionAt(SystemClock.elapsedRealtime(), 0.0) ?: state.currentPosSec
-            val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, state.settings.holdGapSec) }
+            val snap = state.lyrics?.document?.let { evaluateDoc(it, pos, state.settings) }
             state.copy(
                 manualOffsetSec = 0.0,
                 currentPosSec = pos,
@@ -612,7 +616,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         val nextPaused = !currentlyPaused
         val pos = c.positionAt(nowMs, _uiState.value.manualOffsetSec)
         val snap = _uiState.value.lyrics?.document?.let {
-            client.evaluateSync(it, pos, _uiState.value.settings.holdGapSec)
+            evaluateDoc(it, pos, _uiState.value.settings)
         }
         _uiState.update {
             it.copy(
@@ -640,8 +644,10 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
 
     fun updateAccentColor(color: Color) {
         lastExtractedAccentColor = color
-        if (_uiState.value.settings.dynamicAccent) {
-            _uiState.update { it.copy(accentColor = color) }
+        _uiState.update { state ->
+            state.copy(
+                accentColor = state.settings.resolveAccentColor(color, DEFAULT_ACCENT_COLOR),
+            )
         }
     }
 
@@ -650,7 +656,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         val c = clock ?: return
         if (state.isPaused) return
         val pos = c.positionAt(SystemClock.elapsedRealtime(), state.manualOffsetSec)
-        val snap = state.lyrics?.document?.let { client.evaluateSync(it, pos, state.settings.holdGapSec) }
+        val snap = state.lyrics?.document?.let { evaluateDoc(it, pos, state.settings) }
         _uiState.update {
             it.copy(
                 currentPosSec = pos,
@@ -1124,7 +1130,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         val latestState = _uiState.value
         val latestPos = clock?.positionAt(SystemClock.elapsedRealtime(), latestState.manualOffsetSec) ?: pos
         val snap = lyricsResult?.document?.let {
-            client.evaluateSync(it, latestPos, latestState.settings.holdGapSec)
+            evaluateDoc(it, latestPos, latestState.settings)
         }
         _uiState.update { state ->
             if (state.track != null && isSameTrack(state.track, match)) {

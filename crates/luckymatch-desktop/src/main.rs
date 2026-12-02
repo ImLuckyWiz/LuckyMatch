@@ -3,6 +3,7 @@
 mod app_view;
 mod audio_capture;
 mod backend;
+mod gap_indicator;
 mod settings;
 mod settings_view;
 mod win32_window;

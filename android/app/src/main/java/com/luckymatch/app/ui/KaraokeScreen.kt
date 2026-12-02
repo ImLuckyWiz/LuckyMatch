@@ -250,9 +250,7 @@ fun KaraokeScreen(
                         snapshot = state.syncSnapshot,
                         posSec = state.currentPosSec,
                         accentColor = state.accentColor,
-                        fontScale = state.settings.fontScale,
-                        showBackgroundVocals = state.settings.showBackgroundVocals,
-                        showInstrumentalDots = state.settings.showInstrumentalDots,
+                        settings = state.settings,
                         modifier = Modifier.fillMaxSize(),
                     )
                 }

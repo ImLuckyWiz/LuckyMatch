@@ -14,6 +14,7 @@ pub fn parse_lrc(lrc_text: &str, duration_ms: Option<u64>) -> Option<LyricsDocum
     }
 
     let mut raw_items: Vec<(f64, String)> = Vec::new();
+    let mut stop_markers: Vec<f64> = Vec::new();
 
     for line in lrc_text.lines() {
         let mut tags = Vec::new();
@@ -39,6 +40,7 @@ pub fn parse_lrc(lrc_text: &str, duration_ms: Option<u64>) -> Option<LyricsDocum
         }
         let text = line[last_end..].trim();
         if text.is_empty() {
+            stop_markers.extend(tags);
             continue;
         }
         for start in tags {
@@ -51,6 +53,7 @@ pub fn parse_lrc(lrc_text: &str, duration_ms: Option<u64>) -> Option<LyricsDocum
     }
 
     raw_items.sort_by(|a, b| a.0.total_cmp(&b.0));
+    stop_markers.sort_by(|a, b| a.total_cmp(b));
 
     let fallback_dur = duration_ms
         .filter(|&d| d > 0)
@@ -64,7 +67,12 @@ pub fn parse_lrc(lrc_text: &str, duration_ms: Option<u64>) -> Option<LyricsDocum
             .get(i + 1)
             .map(|(s, _)| *s)
             .unwrap_or(fallback_dur);
-        let end_time = next_start.min(round_ms(start_time + 7.0)).max(start_time);
+        let stop_marker = stop_markers
+            .iter()
+            .copied()
+            .find(|&m| m > start_time && m <= next_start);
+        let end_cap = stop_marker.unwrap_or(next_start);
+        let end_time = end_cap.min(round_ms(start_time + 7.0)).max(start_time);
 
         let lead = VocalTrack {
             start_time,
@@ -117,5 +125,14 @@ mod tests {
         assert!((doc.lines[1].end_time - 20.0).abs() < 1e-6); // capped at start + 7s
         assert!((doc.lines[2].start_time - 40.0).abs() < 1e-6);
         assert!((doc.lines[2].end_time - 47.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn empty_timestamp_marker_caps_preceding_line_end_time() {
+        let lrc = "[00:10.00]Line before break\n[00:12.50]\n[00:22.00]After break";
+        let doc = parse_lrc(lrc, Some(30_000)).expect("LRC should parse");
+        assert_eq!(doc.lines.len(), 2);
+        assert!((doc.lines[0].end_time - 12.5).abs() < 1e-6);
+        assert!((doc.lines[1].start_time - 22.0).abs() < 1e-6);
     }
 }

@@ -198,7 +198,8 @@ fn render_lyrics_body<W: Write>(
 
     for idx in start..end {
         let line = &doc.lines[idx];
-        let is_active = snap.active_index == Some(idx) && !snap.in_instrumental_gap;
+        let is_active =
+            snap.active_index == Some(idx) && !snap.in_instrumental_gap && !snap.after_last_line;
 
         if is_active {
             write!(out, "  ▶ ")?;
@@ -227,11 +228,19 @@ fn render_lyrics_body<W: Write>(
         }
     }
 
-    if snap.in_instrumental_gap {
+    if let Some(gap) = snap.gap {
         queue!(out, Clear(ClearType::UntilNewLine))?;
         write!(out, "\r\n")?;
-        queue!(out, SetForegroundColor(Color::DarkGrey))?;
-        write!(out, "  ··· instrumental / waiting ···")?;
+        let width = 16usize;
+        let filled = ((gap.progress.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+        let bar: String = "█".repeat(filled) + &"░".repeat(width - filled);
+        let color = if gap.remaining_sec <= 1.5 {
+            Color::Yellow
+        } else {
+            Color::DarkGrey
+        };
+        queue!(out, SetForegroundColor(color))?;
+        write!(out, "  [{bar}] {:.1}s", gap.remaining_sec)?;
         queue!(out, ResetColor, Clear(ClearType::UntilNewLine))?;
         write!(out, "\r\n")?;
     }

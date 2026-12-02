@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use luckymatch_core::{LuckyMatchConfig, LyricsSource};
+use luckymatch_core::{GapConfig, LuckyMatchConfig, LyricsSource, DEFAULT_MIN_GAP_SEC, GAP_LEAD_IN_SEC};
 use serde::{Deserialize, Serialize};
 
 use crate::audio_capture::CaptureSource;
@@ -18,8 +18,102 @@ pub const FONT_SCALE_MAX: f32 = 1.40;
 pub const FONT_SCALE_SMALL: f32 = 0.85;
 pub const FONT_SCALE_NORMAL: f32 = 1.0;
 pub const FONT_SCALE_LARGE: f32 = 1.2;
-pub const HOLD_GAP_MIN_SEC: f64 = 1.0;
-pub const HOLD_GAP_MAX_SEC: f64 = 5.0;
+pub const GAP_MIN_SEC_MIN: f64 = 1.5;
+pub const GAP_MIN_SEC_MAX: f64 = 10.0;
+pub const DEFAULT_CUSTOM_ACCENT_HEX: &str = "#7C5CFF";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GapIndicatorStyle {
+    #[default]
+    Dots,
+    Wave,
+    Ring,
+    Bar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GapDirection {
+    #[default]
+    Fill,
+    Empty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GapSize {
+    Small,
+    #[default]
+    Medium,
+    Large,
+}
+
+impl GapSize {
+    pub fn scale(self) -> f32 {
+        match self {
+            GapSize::Small => 0.75,
+            GapSize::Medium => 1.0,
+            GapSize::Large => 1.4,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum GapAlignment {
+    #[default]
+    Left,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LyricsAlignment {
+    #[default]
+    Default,
+    Center,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum AccentPreset {
+    #[default]
+    Dynamic,
+    Sky,
+    Violet,
+    Emerald,
+    Pink,
+    Amber,
+    Custom,
+}
+
+impl AccentPreset {
+    pub const FIXED_SWATCHES: [(AccentPreset, &'static str, (u8, u8, u8)); 5] = [
+        (AccentPreset::Sky, "Sky", (47, 155, 255)),
+        (AccentPreset::Violet, "Violet", (124, 92, 255)),
+        (AccentPreset::Emerald, "Emerald", (43, 182, 115)),
+        (AccentPreset::Pink, "Pink", (232, 80, 138)),
+        (AccentPreset::Amber, "Amber", (255, 154, 61)),
+    ];
+
+    pub fn fixed_rgb(self) -> Option<(u8, u8, u8)> {
+        Self::FIXED_SWATCHES
+            .iter()
+            .find(|(preset, _, _)| *preset == self)
+            .map(|(_, _, rgb)| *rgb)
+    }
+}
+
+pub fn parse_hex_rgb(input: &str) -> Option<(u8, u8, u8)> {
+    let trimmed = input.trim().strip_prefix('#').unwrap_or(input.trim());
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&trimmed[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&trimmed[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&trimmed[4..6], 16).ok()?;
+    Some((r, g, b))
+}
+
+pub fn normalize_hex(input: &str) -> Option<String> {
+    let (r, g, b) = parse_hex_rgb(input)?;
+    Some(format!("#{r:02X}{g:02X}{b:02X}"))
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -30,14 +124,27 @@ pub struct DesktopSettings {
     pub overlay_next_lines: usize,
     pub font_scale: f32,
     pub show_background_vocals: bool,
-    pub show_instrumental_dots: bool,
+    #[serde(alias = "show_instrumental_dots")]
+    pub gap_indicator_enabled: bool,
+    pub gap_style: GapIndicatorStyle,
+    pub gap_show_countdown: bool,
+    pub gap_show_cue: bool,
+    pub gap_direction: GapDirection,
+    #[serde(alias = "hold_gap_sec")]
+    pub gap_min_sec: f64,
+    pub gap_show_intro: bool,
+    pub gap_warning_pulse: bool,
+    pub gap_size: GapSize,
+    pub gap_alignment: GapAlignment,
+    pub lyrics_alignment: LyricsAlignment,
+    pub accent_preset: AccentPreset,
+    pub custom_accent_hex: String,
+    pub reduce_motion: bool,
     pub auto_hide_overlay_controls: bool,
     pub hide_overlay_badges: bool,
-    pub dynamic_accent: bool,
     pub default_source: CaptureSource,
     pub auto_sync_on_launch: bool,
     pub preferred_lyrics_provider: Option<LyricsSource>,
-    pub hold_gap_sec: f64,
 }
 
 impl Default for DesktopSettings {
@@ -49,14 +156,25 @@ impl Default for DesktopSettings {
             overlay_next_lines: 1,
             font_scale: FONT_SCALE_NORMAL,
             show_background_vocals: true,
-            show_instrumental_dots: true,
+            gap_indicator_enabled: true,
+            gap_style: GapIndicatorStyle::Dots,
+            gap_show_countdown: false,
+            gap_show_cue: false,
+            gap_direction: GapDirection::Fill,
+            gap_min_sec: DEFAULT_MIN_GAP_SEC,
+            gap_show_intro: true,
+            gap_warning_pulse: true,
+            gap_size: GapSize::Medium,
+            gap_alignment: GapAlignment::Left,
+            lyrics_alignment: LyricsAlignment::Default,
+            accent_preset: AccentPreset::Dynamic,
+            custom_accent_hex: DEFAULT_CUSTOM_ACCENT_HEX.to_string(),
+            reduce_motion: false,
             auto_hide_overlay_controls: false,
             hide_overlay_badges: false,
-            dynamic_accent: true,
             default_source: CaptureSource::Loopback,
             auto_sync_on_launch: true,
             preferred_lyrics_provider: None,
-            hold_gap_sec: 2.5,
         }
     }
 }
@@ -86,11 +204,13 @@ impl DesktopSettings {
         } else {
             defaults.font_scale
         };
-        self.hold_gap_sec = if self.hold_gap_sec.is_finite() {
-            self.hold_gap_sec.clamp(HOLD_GAP_MIN_SEC, HOLD_GAP_MAX_SEC)
+        self.gap_min_sec = if self.gap_min_sec.is_finite() {
+            ((self.gap_min_sec.clamp(GAP_MIN_SEC_MIN, GAP_MIN_SEC_MAX) * 10.0).round()) / 10.0
         } else {
-            defaults.hold_gap_sec
+            defaults.gap_min_sec
         };
+        self.custom_accent_hex = normalize_hex(&self.custom_accent_hex)
+            .unwrap_or_else(|| DEFAULT_CUSTOM_ACCENT_HEX.to_string());
         if self.preferred_lyrics_provider == Some(LyricsSource::Cache) {
             self.preferred_lyrics_provider = None;
         }
@@ -99,6 +219,26 @@ impl DesktopSettings {
     pub fn sanitized(mut self) -> Self {
         self.clamp_in_place();
         self
+    }
+
+    pub fn gap_config(&self) -> GapConfig {
+        GapConfig {
+            min_gap_sec: self.gap_min_sec,
+            show_intro: self.gap_show_intro,
+            lead_in_sec: GAP_LEAD_IN_SEC,
+        }
+    }
+
+    pub fn resolve_accent_rgb(
+        &self,
+        album_rgb: (u8, u8, u8),
+        default_rgb: (u8, u8, u8),
+    ) -> (u8, u8, u8) {
+        match self.accent_preset {
+            AccentPreset::Dynamic => album_rgb,
+            AccentPreset::Custom => parse_hex_rgb(&self.custom_accent_hex).unwrap_or(default_rgb),
+            other => other.fixed_rgb().unwrap_or(default_rgb),
+        }
     }
 
     pub fn active_opacity(&self, compact_mode: bool) -> f32 {
@@ -128,8 +268,26 @@ impl DesktopSettings {
             return Self::default();
         };
         let clean = raw.trim_start_matches('\u{FEFF}');
-        match serde_json::from_str::<Self>(clean) {
-            Ok(parsed) => parsed.sanitized(),
+        match serde_json::from_str::<serde_json::Value>(clean) {
+            Ok(val) => {
+                let legacy_no_dynamic = val.get("accent_preset").is_none()
+                    && val.get("dynamic_accent").and_then(|v| v.as_bool()) == Some(false);
+                match serde_json::from_value::<Self>(val) {
+                    Ok(mut parsed) => {
+                        if legacy_no_dynamic {
+                            parsed.accent_preset = AccentPreset::Sky;
+                        }
+                        parsed.sanitized()
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            "Failed to deserialize desktop settings at {}: {err}",
+                            path.display()
+                        );
+                        Self::default()
+                    }
+                }
+            }
             Err(err) => {
                 tracing::warn!(
                     "Failed to parse desktop settings at {}: {err}",
@@ -254,14 +412,25 @@ mod tests {
         assert_eq!(s.overlay_next_lines, 1);
         assert!((s.font_scale - 1.0).abs() < 1e-6);
         assert!(s.show_background_vocals);
-        assert!(s.show_instrumental_dots);
+        assert!(s.gap_indicator_enabled);
+        assert_eq!(s.gap_style, GapIndicatorStyle::Dots);
+        assert!(!s.gap_show_countdown);
+        assert!(!s.gap_show_cue);
+        assert_eq!(s.gap_direction, GapDirection::Fill);
+        assert!((s.gap_min_sec - 4.0).abs() < 1e-6);
+        assert!(s.gap_show_intro);
+        assert!(s.gap_warning_pulse);
+        assert_eq!(s.gap_size, GapSize::Medium);
+        assert_eq!(s.gap_alignment, GapAlignment::Left);
+        assert_eq!(s.lyrics_alignment, LyricsAlignment::Default);
+        assert_eq!(s.accent_preset, AccentPreset::Dynamic);
+        assert_eq!(s.custom_accent_hex, "#7C5CFF");
+        assert!(!s.reduce_motion);
         assert!(!s.auto_hide_overlay_controls);
         assert!(!s.hide_overlay_badges);
-        assert!(s.dynamic_accent);
         assert_eq!(s.default_source, CaptureSource::Loopback);
         assert!(s.auto_sync_on_launch);
         assert_eq!(s.preferred_lyrics_provider, None);
-        assert!((s.hold_gap_sec - 2.5).abs() < 1e-6);
     }
 
     #[test]
@@ -272,7 +441,8 @@ mod tests {
             overlay_prev_lines: 99,
             overlay_next_lines: 0,
             font_scale: 0.2,
-            hold_gap_sec: 12.0,
+            gap_min_sec: 15.0,
+            custom_accent_hex: "not-hex".to_string(),
             preferred_lyrics_provider: Some(LyricsSource::Cache),
             ..Default::default()
         };
@@ -283,25 +453,26 @@ mod tests {
         assert_eq!(s.overlay_prev_lines, OVERLAY_PREV_LINES_MAX);
         assert_eq!(s.overlay_next_lines, OVERLAY_NEXT_LINES_MIN);
         assert!((s.font_scale - FONT_SCALE_MIN).abs() < 1e-6);
-        assert!((s.hold_gap_sec - HOLD_GAP_MAX_SEC).abs() < 1e-6);
+        assert!((s.gap_min_sec - GAP_MIN_SEC_MAX).abs() < 1e-6);
+        assert_eq!(s.custom_accent_hex, DEFAULT_CUSTOM_ACCENT_HEX);
         assert_eq!(s.preferred_lyrics_provider, None);
 
         let nan_settings = DesktopSettings {
             overlay_opacity: f32::NAN,
             full_opacity: f32::INFINITY,
             font_scale: f32::NEG_INFINITY,
-            hold_gap_sec: f64::NAN,
+            gap_min_sec: f64::NAN,
             ..Default::default()
         }
         .sanitized();
         assert!((nan_settings.overlay_opacity - 0.85).abs() < 1e-6);
         assert!((nan_settings.full_opacity - 1.0).abs() < 1e-6);
         assert!((nan_settings.font_scale - 1.0).abs() < 1e-6);
-        assert!((nan_settings.hold_gap_sec - 2.5).abs() < 1e-6);
+        assert!((nan_settings.gap_min_sec - DEFAULT_MIN_GAP_SEC).abs() < 1e-6);
     }
 
     #[test]
-    fn roundtrips_settings_json_and_handles_partial_json_with_bom() {
+    fn roundtrips_settings_json_and_migrates_legacy_fields() {
         let dir = std::env::temp_dir().join(format!("luckymatch_settings_test_{}", std::process::id()));
         let path = dir.join("nested").join("settings.json");
 
@@ -312,33 +483,50 @@ mod tests {
             overlay_next_lines: 3,
             font_scale: FONT_SCALE_LARGE,
             show_background_vocals: false,
-            show_instrumental_dots: false,
+            gap_indicator_enabled: false,
+            gap_style: GapIndicatorStyle::Ring,
+            gap_show_countdown: true,
+            gap_show_cue: true,
+            gap_direction: GapDirection::Empty,
+            gap_min_sec: 7.0,
+            gap_show_intro: false,
+            gap_warning_pulse: false,
+            gap_size: GapSize::Large,
+            gap_alignment: GapAlignment::Center,
+            lyrics_alignment: LyricsAlignment::Center,
+            accent_preset: AccentPreset::Custom,
+            custom_accent_hex: "#2BB673".to_string(),
+            reduce_motion: true,
             auto_hide_overlay_controls: true,
             hide_overlay_badges: true,
-            dynamic_accent: false,
             default_source: CaptureSource::Mic,
             auto_sync_on_launch: false,
             preferred_lyrics_provider: Some(LyricsSource::SpicyLyrics),
-            hold_gap_sec: 3.5,
         };
 
         original.save_to_path(&path).expect("save settings");
         let loaded = DesktopSettings::load_from_path(&path);
         assert_eq!(loaded, original);
 
-        // Partial JSON with UTF-8 BOM + out-of-range value should merge defaults & clamp.
-        let partial_path = dir.join("partial.json");
+        // Legacy JSON with UTF-8 BOM, old field names, and out-of-range values should migrate & clamp.
+        let legacy_path = dir.join("legacy.json");
         std::fs::write(
-            &partial_path,
-            "\u{FEFF}{\"overlay_opacity\": 0.1, \"default_source\": \"Mic\", \"hold_gap_sec\": 0.5}",
+            &legacy_path,
+            "\u{FEFF}{\"overlay_opacity\": 0.1, \"default_source\": \"Mic\", \"show_instrumental_dots\": false, \"hold_gap_sec\": 0.5, \"dynamic_accent\": false}",
         )
         .unwrap();
-        let partial = DesktopSettings::load_from_path(&partial_path);
-        assert!((partial.overlay_opacity - OVERLAY_OPACITY_MIN).abs() < 1e-6);
-        assert_eq!(partial.default_source, CaptureSource::Mic);
-        assert!((partial.hold_gap_sec - HOLD_GAP_MIN_SEC).abs() < 1e-6);
-        assert!(partial.show_background_vocals);
-        assert_eq!(partial.overlay_next_lines, 1);
+        let legacy = DesktopSettings::load_from_path(&legacy_path);
+        assert!((legacy.overlay_opacity - OVERLAY_OPACITY_MIN).abs() < 1e-6);
+        assert_eq!(legacy.default_source, CaptureSource::Mic);
+        assert!(!legacy.gap_indicator_enabled);
+        assert!((legacy.gap_min_sec - GAP_MIN_SEC_MIN).abs() < 1e-6);
+        assert_eq!(legacy.accent_preset, AccentPreset::Sky);
+        assert!(legacy.show_background_vocals);
+        assert_eq!(legacy.overlay_next_lines, 1);
+
+        assert_eq!(parse_hex_rgb("2f9bff"), Some((47, 155, 255)));
+        assert_eq!(normalize_hex(" #2bb673 "), Some("#2BB673".to_string()));
+        assert_eq!(parse_hex_rgb("#12345"), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

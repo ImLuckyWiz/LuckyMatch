@@ -684,6 +684,8 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_evaluate_sync(
     ): Int
+    external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_evaluate_sync_with_config(
+    ): Int
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics(
     ): Int
     external fun uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics_from_source(
@@ -721,6 +723,8 @@ internal object UniffiLib {
     external fun uniffi_luckymatch_ffi_fn_constructor_luckymatchclient_new(`config`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): Long
     external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_evaluate_sync(`ptr`: Long,`doc`: RustBuffer.ByValue,`positionSec`: Double,`holdGapSec`: Double,uniffi_out_err: UniffiRustCallStatus, 
+    ): RustBuffer.ByValue
+    external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_evaluate_sync_with_config(`ptr`: Long,`doc`: RustBuffer.ByValue,`positionSec`: Double,`gapConfig`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
     ): RustBuffer.ByValue
     external fun uniffi_luckymatch_ffi_fn_method_luckymatchclient_fetch_lyrics(`ptr`: Long,`title`: RustBuffer.ByValue,`artist`: RustBuffer.ByValue,`spotifyTrackId`: RustBuffer.ByValue,`alternateSpotifyIds`: RustBuffer.ByValue,`isrc`: RustBuffer.ByValue,`durationMs`: RustBuffer.ByValue,
     ): Long
@@ -850,6 +854,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_evaluate_sync() and 0xFFFF) != 53675) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_evaluate_sync_with_config() and 0xFFFF) != 36186) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_luckymatch_ffi_checksum_method_luckymatchclient_fetch_lyrics() and 0xFFFF) != 60035) {
@@ -1363,6 +1370,8 @@ public interface LuckyMatchClientInterface {
     
     fun `evaluateSync`(`doc`: FfiLyricsDocument, `positionSec`: kotlin.Double, `holdGapSec`: kotlin.Double): FfiSyncSnapshot
     
+    fun `evaluateSyncWithConfig`(`doc`: FfiLyricsDocument, `positionSec`: kotlin.Double, `gapConfig`: FfiGapConfig): FfiSyncSnapshot
+    
     suspend fun `fetchLyrics`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?): FfiLyricsResult?
     
     suspend fun `fetchLyricsFromSource`(`title`: kotlin.String, `artist`: kotlin.String, `spotifyTrackId`: kotlin.String?, `alternateSpotifyIds`: List<kotlin.String>, `isrc`: kotlin.String?, `durationMs`: kotlin.ULong?, `source`: FfiLyricsSource): FfiLyricsResult?
@@ -1501,6 +1510,22 @@ open class LuckyMatchClient: Disposable, AutoCloseable, LuckyMatchClientInterfac
         FfiConverterTypeFfiLyricsDocument.lower(`doc`),
         FfiConverterDouble.lower(`positionSec`),
         FfiConverterDouble.lower(`holdGapSec`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `evaluateSyncWithConfig`(`doc`: FfiLyricsDocument, `positionSec`: kotlin.Double, `gapConfig`: FfiGapConfig): FfiSyncSnapshot {
+            return FfiConverterTypeFfiSyncSnapshot.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_luckymatch_ffi_fn_method_luckymatchclient_evaluate_sync_with_config(
+        it,
+        
+        FfiConverterTypeFfiLyricsDocument.lower(`doc`),
+        FfiConverterDouble.lower(`positionSec`),
+        FfiConverterTypeFfiGapConfig.lower(`gapConfig`),_status)
 }
     }
     )
@@ -1647,6 +1672,69 @@ public object FfiConverterTypeLuckyMatchClient: FfiConverter<LuckyMatchClient, L
 
 
 
+data class FfiActiveGap (
+    var `kind`: FfiGapKind
+    , 
+    var `startSec`: kotlin.Double
+    , 
+    var `endSec`: kotlin.Double
+    , 
+    var `rawDurationSec`: kotlin.Double
+    , 
+    var `progress`: kotlin.Double
+    , 
+    var `remainingSec`: kotlin.Double
+    , 
+    var `nextLineIndex`: kotlin.UInt
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiActiveGap: FfiConverterRustBuffer<FfiActiveGap> {
+    override fun read(buf: ByteBuffer): FfiActiveGap {
+        return FfiActiveGap(
+            FfiConverterTypeFfiGapKind.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterDouble.read(buf),
+            FfiConverterUInt.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiActiveGap) = (
+            FfiConverterTypeFfiGapKind.allocationSize(value.`kind`) +
+            FfiConverterDouble.allocationSize(value.`startSec`) +
+            FfiConverterDouble.allocationSize(value.`endSec`) +
+            FfiConverterDouble.allocationSize(value.`rawDurationSec`) +
+            FfiConverterDouble.allocationSize(value.`progress`) +
+            FfiConverterDouble.allocationSize(value.`remainingSec`) +
+            FfiConverterUInt.allocationSize(value.`nextLineIndex`)
+    )
+
+    override fun write(value: FfiActiveGap, buf: ByteBuffer) {
+            FfiConverterTypeFfiGapKind.write(value.`kind`, buf)
+            FfiConverterDouble.write(value.`startSec`, buf)
+            FfiConverterDouble.write(value.`endSec`, buf)
+            FfiConverterDouble.write(value.`rawDurationSec`, buf)
+            FfiConverterDouble.write(value.`progress`, buf)
+            FfiConverterDouble.write(value.`remainingSec`, buf)
+            FfiConverterUInt.write(value.`nextLineIndex`, buf)
+    }
+}
+
+
+
 data class FfiConfig (
     var `spotifyClientId`: kotlin.String?
     , 
@@ -1695,6 +1783,49 @@ public object FfiConverterTypeFfiConfig: FfiConverterRustBuffer<FfiConfig> {
             FfiConverterOptionalString.write(value.`spicyLyricsApiKey`, buf)
             FfiConverterOptionalString.write(value.`cacheDir`, buf)
             FfiConverterOptionalString.write(value.`customLyricsDir`, buf)
+    }
+}
+
+
+
+data class FfiGapConfig (
+    var `minGapSec`: kotlin.Double
+    , 
+    var `showIntro`: kotlin.Boolean
+    , 
+    var `leadInSec`: kotlin.Double
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiGapConfig: FfiConverterRustBuffer<FfiGapConfig> {
+    override fun read(buf: ByteBuffer): FfiGapConfig {
+        return FfiGapConfig(
+            FfiConverterDouble.read(buf),
+            FfiConverterBoolean.read(buf),
+            FfiConverterDouble.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiGapConfig) = (
+            FfiConverterDouble.allocationSize(value.`minGapSec`) +
+            FfiConverterBoolean.allocationSize(value.`showIntro`) +
+            FfiConverterDouble.allocationSize(value.`leadInSec`)
+    )
+
+    override fun write(value: FfiGapConfig, buf: ByteBuffer) {
+            FfiConverterDouble.write(value.`minGapSec`, buf)
+            FfiConverterBoolean.write(value.`showIntro`, buf)
+            FfiConverterDouble.write(value.`leadInSec`, buf)
     }
 }
 
@@ -2032,6 +2163,10 @@ data class FfiSyncSnapshot (
     , 
     var `inInstrumentalGap`: kotlin.Boolean
     , 
+    var `gap`: FfiActiveGap?
+    , 
+    var `afterLastLine`: kotlin.Boolean
+    , 
     var `leadSyllables`: List<FfiSyllableProgress>
     , 
     var `backgroundLines`: List<List<FfiSyllableProgress>>
@@ -2055,6 +2190,8 @@ public object FfiConverterTypeFfiSyncSnapshot: FfiConverterRustBuffer<FfiSyncSna
             FfiConverterOptionalUInt.read(buf),
             FfiConverterOptionalUInt.read(buf),
             FfiConverterBoolean.read(buf),
+            FfiConverterOptionalTypeFfiActiveGap.read(buf),
+            FfiConverterBoolean.read(buf),
             FfiConverterSequenceTypeFfiSyllableProgress.read(buf),
             FfiConverterSequenceSequenceTypeFfiSyllableProgress.read(buf),
         )
@@ -2065,6 +2202,8 @@ public object FfiConverterTypeFfiSyncSnapshot: FfiConverterRustBuffer<FfiSyncSna
             FfiConverterOptionalUInt.allocationSize(value.`activeIndex`) +
             FfiConverterOptionalUInt.allocationSize(value.`focusIndex`) +
             FfiConverterBoolean.allocationSize(value.`inInstrumentalGap`) +
+            FfiConverterOptionalTypeFfiActiveGap.allocationSize(value.`gap`) +
+            FfiConverterBoolean.allocationSize(value.`afterLastLine`) +
             FfiConverterSequenceTypeFfiSyllableProgress.allocationSize(value.`leadSyllables`) +
             FfiConverterSequenceSequenceTypeFfiSyllableProgress.allocationSize(value.`backgroundLines`)
     )
@@ -2074,6 +2213,8 @@ public object FfiConverterTypeFfiSyncSnapshot: FfiConverterRustBuffer<FfiSyncSna
             FfiConverterOptionalUInt.write(value.`activeIndex`, buf)
             FfiConverterOptionalUInt.write(value.`focusIndex`, buf)
             FfiConverterBoolean.write(value.`inInstrumentalGap`, buf)
+            FfiConverterOptionalTypeFfiActiveGap.write(value.`gap`, buf)
+            FfiConverterBoolean.write(value.`afterLastLine`, buf)
             FfiConverterSequenceTypeFfiSyllableProgress.write(value.`leadSyllables`, buf)
             FfiConverterSequenceSequenceTypeFfiSyllableProgress.write(value.`backgroundLines`, buf)
     }
@@ -2244,6 +2385,40 @@ public object FfiConverterTypeFfiError : FfiConverterRustBuffer<FfiException> {
 
 
 
+enum class FfiGapKind {
+    
+    INTRO,
+    INTERLUDE;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiGapKind: FfiConverterRustBuffer<FfiGapKind> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiGapKind.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiGapKind) = 4UL
+
+    override fun write(value: FfiGapKind, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+
 enum class FfiLyricsKind {
     
     SYLLABLE,
@@ -2406,6 +2581,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
         } else {
             buf.put(1)
             FfiConverterString.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeFfiActiveGap: FfiConverterRustBuffer<FfiActiveGap?> {
+    override fun read(buf: ByteBuffer): FfiActiveGap? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeFfiActiveGap.read(buf)
+    }
+
+    override fun allocationSize(value: FfiActiveGap?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeFfiActiveGap.allocationSize(value)
+        }
+    }
+
+    override fun write(value: FfiActiveGap?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeFfiActiveGap.write(value, buf)
         }
     }
 }

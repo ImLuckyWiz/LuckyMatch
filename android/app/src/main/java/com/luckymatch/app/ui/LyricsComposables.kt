@@ -1,6 +1,11 @@
 package com.luckymatch.app.ui
 
-import androidx.compose.foundation.background
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -12,15 +17,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.clipRect
@@ -30,11 +32,18 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.luckymatch.app.data.AppSettings
+import com.luckymatch.app.data.LyricsAlignment
 import uniffi.luckymatch_ffi.FfiLyricsDocument
 import uniffi.luckymatch_ffi.FfiSyllableProgress
 import uniffi.luckymatch_ffi.FfiSyncSnapshot
 import kotlin.math.abs
-import kotlin.math.sin
+
+private enum class LyricsTextAlign {
+    LEFT,
+    CENTER,
+    RIGHT,
+}
 
 fun expandForWrapping(syllables: List<FfiSyllableProgress>): List<List<FfiSyllableProgress>> {
     val flat = ArrayList<FfiSyllableProgress>(syllables.size)
@@ -86,9 +95,7 @@ fun LyricsStage(
     snapshot: FfiSyncSnapshot?,
     posSec: Double,
     accentColor: Color,
-    fontScale: Float = 1.0f,
-    showBackgroundVocals: Boolean = true,
-    showInstrumentalDots: Boolean = true,
+    settings: AppSettings,
     modifier: Modifier = Modifier,
 ) {
     val view = LocalView.current
@@ -103,6 +110,11 @@ fun LyricsStage(
     val focus = snapshot?.focusIndex?.toInt() ?: 0
     val active = snapshot?.activeIndex?.toInt()
     val inGap = snapshot?.inInstrumentalGap ?: false
+    val activeGap = snapshot?.gap
+    val afterLastLine = snapshot?.afterLastLine ?: false
+    val fontScale = settings.fontScale
+    val centerLyrics = settings.lyricsAlignment == LyricsAlignment.CENTER
+    val animMs = if (settings.reduceMotion) 150 else 380
 
     val start = (focus - 2).coerceAtLeast(0)
     val end = (focus + 4).coerceAtMost(document.lines.size)
@@ -113,20 +125,46 @@ fun LyricsStage(
             .padding(horizontal = 24.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.Center,
     ) {
-        if (inGap && showInstrumentalDots) {
-            InstrumentalDots(posSec = posSec, accentColor = accentColor)
-            Spacer(modifier = Modifier.height(10.dp))
-        }
-
         for (idx in start until end) {
+            val showGapHere = settings.gapIndicatorEnabled &&
+                activeGap != null &&
+                activeGap.nextLineIndex.toInt() == idx
+
+            AnimatedVisibility(
+                visible = showGapHere,
+                enter = expandVertically(tween(animMs)) + fadeIn(tween(animMs)),
+                exit = shrinkVertically(tween(animMs)) + fadeOut(tween(animMs)),
+            ) {
+                val gap = activeGap ?: return@AnimatedVisibility
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    GapIndicator(
+                        progress = gap.progress,
+                        remainingSec = gap.remainingSec,
+                        posSec = posSec,
+                        settings = settings,
+                        accentColor = accentColor,
+                    )
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
+            }
+
             val line = document.lines[idx]
-            val isActive = active == idx && !inGap
+            val isActive = active == idx && !inGap && !afterLastLine
             val dist = abs(idx - focus)
+            val lineAlign = when {
+                centerLyrics -> LyricsTextAlign.CENTER
+                line.oppositeAligned -> LyricsTextAlign.RIGHT
+                else -> LyricsTextAlign.LEFT
+            }
 
             if (isActive && snapshot != null) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalAlignment = if (line.oppositeAligned) Alignment.End else Alignment.Start,
+                    horizontalAlignment = when (lineAlign) {
+                        LyricsTextAlign.CENTER -> Alignment.CenterHorizontally
+                        LyricsTextAlign.RIGHT -> Alignment.End
+                        LyricsTextAlign.LEFT -> Alignment.Start
+                    },
                 ) {
                     SyllableLine(
                         syllables = snapshot.leadSyllables,
@@ -134,11 +172,11 @@ fun LyricsStage(
                         fontWeight = FontWeight.Bold,
                         litColor = Color.White,
                         unlitColor = Color.White.copy(alpha = 0.30f),
-                        rightAlign = line.oppositeAligned,
+                        align = lineAlign,
                         liftActive = true,
                     )
 
-                    if (showBackgroundVocals) {
+                    if (settings.showBackgroundVocals) {
                         for (bg in snapshot.backgroundLines) {
                             Spacer(modifier = Modifier.height(4.dp))
                             SyllableLine(
@@ -147,7 +185,7 @@ fun LyricsStage(
                                 fontWeight = FontWeight.SemiBold,
                                 litColor = Color(0xFF9BE7FF),
                                 unlitColor = Color(0xFF9BE7FF).copy(alpha = 0.28f),
-                                rightAlign = line.oppositeAligned,
+                                align = lineAlign,
                                 liftActive = false,
                             )
                         }
@@ -160,7 +198,7 @@ fun LyricsStage(
                     2 -> (16.5f * fontScale).sp to 0.24f
                     else -> (15f * fontScale).sp to 0.14f
                 }
-                val isPast = active != null && idx < active
+                val isPast = active != null && (idx < active || (idx == active && afterLastLine))
                 val finalAlpha = if (isPast) baseAlpha * 0.72f else baseAlpha
 
                 Text(
@@ -169,7 +207,11 @@ fun LyricsStage(
                     fontWeight = FontWeight.SemiBold,
                     color = Color.White.copy(alpha = finalAlpha),
                     lineHeight = fontSize * 1.25f,
-                    textAlign = if (line.oppositeAligned) TextAlign.End else TextAlign.Start,
+                    textAlign = when (lineAlign) {
+                        LyricsTextAlign.CENTER -> TextAlign.Center
+                        LyricsTextAlign.RIGHT -> TextAlign.End
+                        LyricsTextAlign.LEFT -> TextAlign.Start
+                    },
                     modifier = Modifier.fillMaxWidth(),
                 )
             }
@@ -189,7 +231,7 @@ private fun SyllableLine(
     fontWeight: FontWeight,
     litColor: Color,
     unlitColor: Color,
-    rightAlign: Boolean,
+    align: LyricsTextAlign,
     liftActive: Boolean,
 ) {
     val wordGroups = remember(syllables) { expandForWrapping(syllables) }
@@ -197,10 +239,10 @@ private fun SyllableLine(
 
     FlowRow(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = if (rightAlign) {
-            Arrangement.spacedBy(horizontalSpacing, Alignment.End)
-        } else {
-            Arrangement.spacedBy(horizontalSpacing, Alignment.Start)
+        horizontalArrangement = when (align) {
+            LyricsTextAlign.CENTER -> Arrangement.spacedBy(horizontalSpacing, Alignment.CenterHorizontally)
+            LyricsTextAlign.RIGHT -> Arrangement.spacedBy(horizontalSpacing, Alignment.End)
+            LyricsTextAlign.LEFT -> Arrangement.spacedBy(horizontalSpacing, Alignment.Start)
         },
         verticalArrangement = Arrangement.spacedBy(2.dp),
     ) {
@@ -236,26 +278,6 @@ private fun SyllableLine(
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun InstrumentalDots(posSec: Double, accentColor: Color) {
-    Row(
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        for (i in 0..2) {
-            val phase = (sin(posSec * 3.5 - i * 0.9).toFloat() * 0.5f + 0.5f)
-            val alpha = 0.25f + phase * 0.75f
-            val dotSize = (7f + phase * 3f).dp
-            Box(
-                modifier = Modifier
-                    .size(dotSize)
-                    .clip(CircleShape)
-                    .background(accentColor.copy(alpha = alpha))
-            )
         }
     }
 }

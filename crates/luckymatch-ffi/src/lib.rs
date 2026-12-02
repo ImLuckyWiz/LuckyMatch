@@ -3,9 +3,10 @@ use std::time::Instant;
 
 use luckymatch_core::lyrics::{lrc::parse_lrc, ttml::parse_ttml, yrc::parse_yrc};
 use luckymatch_core::{
-    evaluate_lyrics, CoreError, LuckyMatchConfig, LuckyMatchEngine, LyricsDocument, LyricsKind,
-    LyricsLine, LyricsQuery, LyricsResult, LyricsSource, RecognitionMatch, SpotifyTrackInfo,
-    Syllable, SyllableProgress, SyncSnapshot, VocalTrack,
+    evaluate_lyrics, evaluate_lyrics_with_config, ActiveGap, CoreError, GapConfig, GapKind,
+    LuckyMatchConfig, LuckyMatchEngine, LyricsDocument, LyricsKind, LyricsLine, LyricsQuery,
+    LyricsResult, LyricsSource, RecognitionMatch, SpotifyTrackInfo, Syllable, SyllableProgress,
+    SyncSnapshot, VocalTrack,
 };
 
 uniffi::setup_scaffolding!();
@@ -140,12 +141,38 @@ pub struct FfiSyllableProgress {
     pub is_part_of_word: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiGapKind {
+    Intro,
+    Interlude,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiGapConfig {
+    pub min_gap_sec: f64,
+    pub show_intro: bool,
+    pub lead_in_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FfiActiveGap {
+    pub kind: FfiGapKind,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub raw_duration_sec: f64,
+    pub progress: f64,
+    pub remaining_sec: f64,
+    pub next_line_index: u32,
+}
+
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSyncSnapshot {
     pub position_sec: f64,
     pub active_index: Option<u32>,
     pub focus_index: Option<u32>,
     pub in_instrumental_gap: bool,
+    pub gap: Option<FfiActiveGap>,
+    pub after_last_line: bool,
     pub lead_syllables: Vec<FfiSyllableProgress>,
     pub background_lines: Vec<Vec<FfiSyllableProgress>>,
 }
@@ -266,6 +293,16 @@ impl LuckyMatchClient {
     ) -> FfiSyncSnapshot {
         let core_doc: LyricsDocument = doc.clone().into();
         evaluate_lyrics(&core_doc, position_sec, hold_gap_sec).into()
+    }
+
+    pub fn evaluate_sync_with_config(
+        &self,
+        doc: &FfiLyricsDocument,
+        position_sec: f64,
+        gap_config: FfiGapConfig,
+    ) -> FfiSyncSnapshot {
+        let core_doc: LyricsDocument = doc.clone().into();
+        evaluate_lyrics_with_config(&core_doc, position_sec, gap_config.into()).into()
     }
 
     pub fn parse_lyrics(
@@ -444,6 +481,39 @@ impl From<SyllableProgress> for FfiSyllableProgress {
     }
 }
 
+impl From<GapKind> for FfiGapKind {
+    fn from(k: GapKind) -> Self {
+        match k {
+            GapKind::Intro => FfiGapKind::Intro,
+            GapKind::Interlude => FfiGapKind::Interlude,
+        }
+    }
+}
+
+impl From<FfiGapConfig> for GapConfig {
+    fn from(c: FfiGapConfig) -> Self {
+        Self {
+            min_gap_sec: c.min_gap_sec,
+            show_intro: c.show_intro,
+            lead_in_sec: c.lead_in_sec,
+        }
+    }
+}
+
+impl From<ActiveGap> for FfiActiveGap {
+    fn from(g: ActiveGap) -> Self {
+        Self {
+            kind: g.kind.into(),
+            start_sec: g.start_sec,
+            end_sec: g.end_sec,
+            raw_duration_sec: g.raw_duration_sec,
+            progress: g.progress,
+            remaining_sec: g.remaining_sec,
+            next_line_index: u32::try_from(g.next_line_index).unwrap_or(0),
+        }
+    }
+}
+
 impl From<SyncSnapshot> for FfiSyncSnapshot {
     fn from(s: SyncSnapshot) -> Self {
         Self {
@@ -451,6 +521,8 @@ impl From<SyncSnapshot> for FfiSyncSnapshot {
             active_index: s.active_index.and_then(|i| u32::try_from(i).ok()),
             focus_index: s.focus_index.and_then(|i| u32::try_from(i).ok()),
             in_instrumental_gap: s.in_instrumental_gap,
+            gap: s.gap.map(Into::into),
+            after_last_line: s.after_last_line,
             lead_syllables: s.lead_syllables.into_iter().map(Into::into).collect(),
             background_lines: s
                 .background_lines
@@ -490,6 +562,21 @@ mod tests {
         assert_eq!(snap.active_index, Some(0));
         assert!(!snap.in_instrumental_gap);
         assert!((snap.lead_syllables[0].progress - 0.5).abs() < 1e-6);
+
+        let gap_cfg = FfiGapConfig {
+            min_gap_sec: 4.0,
+            show_intro: true,
+            lead_in_sec: 0.5,
+        };
+        let intro = client.evaluate_sync_with_config(&doc, 2.5, gap_cfg);
+        let ig = intro.gap.expect("intro gap");
+        assert_eq!(ig.kind, FfiGapKind::Intro);
+        assert_eq!(ig.next_line_index, 0);
+        assert!((ig.progress - 0.5).abs() < 1e-6);
+
+        let outro = client.evaluate_sync_with_config(&doc, 18.0, gap_cfg);
+        assert!(outro.gap.is_none());
+        assert!(outro.after_last_line);
     }
 
     #[tokio::test]
