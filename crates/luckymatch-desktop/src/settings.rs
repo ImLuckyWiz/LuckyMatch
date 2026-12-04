@@ -330,7 +330,7 @@ fn is_dev_checkout() -> bool {
     PathBuf::from("Cargo.toml").exists()
 }
 
-fn appdata_luckymatch_dir() -> Option<PathBuf> {
+pub(crate) fn appdata_luckymatch_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
         std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"))
@@ -341,6 +341,21 @@ fn appdata_luckymatch_dir() -> Option<PathBuf> {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("LuckyMatch"))
+    }
+}
+
+pub(crate) fn local_data_luckymatch_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
             .map(|d| d.join("LuckyMatch"))
     }
 }

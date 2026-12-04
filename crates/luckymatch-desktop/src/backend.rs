@@ -293,8 +293,7 @@ pub fn spawn_backend(
 }
 
 fn fill_default_desktop_dirs(cfg: &mut LuckyMatchConfig) {
-    let local_data_dir = std::env::var_os("LOCALAPPDATA")
-        .map(|d| PathBuf::from(d).join("LuckyMatch"))
+    let local_data_dir = crate::settings::local_data_luckymatch_dir()
         .filter(|_| !PathBuf::from("Cargo.toml").exists());
 
     if cfg.cache_dir.is_none() {
@@ -324,7 +323,7 @@ fn load_desktop_config() -> LoadedDesktopConfig {
         .ok()
         .and_then(|p| p.parent().map(|dir| dir.join("config.json")))
         .filter(|p| p.exists());
-    let appdata_dir = std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"));
+    let appdata_dir = crate::settings::appdata_luckymatch_dir();
     let appdata_cfg = appdata_dir
         .as_ref()
         .map(|d| d.join("config.json"))
