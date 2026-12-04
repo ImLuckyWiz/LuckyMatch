@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=LuckyMatch
+Comment=Real-time audio recognition and synced karaoke lyrics
+Exec=luckymatch-desktop
+Icon=luckymatch
+Terminal=false
+Type=Application
+Categories=AudioVideo;Audio;Music;
+Keywords=lyrics;karaoke;music;shazam;audio;
+StartupWMClass=luckymatch

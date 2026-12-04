@@ -331,7 +331,18 @@ fn is_dev_checkout() -> bool {
 }
 
 fn appdata_luckymatch_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"))
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("LuckyMatch"))
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("LuckyMatch"))
+    }
 }
 
 pub fn settings_path() -> PathBuf {
@@ -546,7 +557,8 @@ mod tests {
 
     #[test]
     fn resolves_dev_vs_appdata_paths() {
-        let appdata = Some(PathBuf::from(r"C:\Users\Test\AppData\Roaming\LuckyMatch"));
+        let base = PathBuf::from("LuckyMatchConfigRoot");
+        let appdata = Some(base.clone());
         assert_eq!(
             resolve_settings_path(true, appdata.clone()),
             PathBuf::from("settings.json")
@@ -557,11 +569,11 @@ mod tests {
         );
         assert_eq!(
             resolve_settings_path(false, appdata.clone()),
-            PathBuf::from(r"C:\Users\Test\AppData\Roaming\LuckyMatch\settings.json")
+            base.join("settings.json")
         );
         assert_eq!(
             resolve_writable_config_path(false, appdata),
-            PathBuf::from(r"C:\Users\Test\AppData\Roaming\LuckyMatch\config.json")
+            base.join("config.json")
         );
         assert_eq!(
             resolve_settings_path(false, None),

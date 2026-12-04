@@ -1,13 +1,9 @@
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod imp {
-    use std::collections::VecDeque;
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
-    use anyhow::{bail, Context, Result};
+    use anyhow::{bail, Result};
     use luckymatch_core::audio::{rms_level, to_mono_16khz_i16_from_f32};
-    use wasapi::{
-        initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
-    };
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum CaptureSource {
@@ -21,7 +17,15 @@ mod imp {
         pub rms: f32,
     }
 
+    #[cfg(windows)]
     pub fn capture_audio(source: CaptureSource, seconds: f32) -> Result<CapturedAudio> {
+        use std::collections::VecDeque;
+        use std::time::Duration;
+        use anyhow::Context;
+        use wasapi::{
+            initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
+        };
+
         let seconds = seconds.clamp(2.0, 15.0);
         let _ = initialize_mta();
 
@@ -117,9 +121,103 @@ mod imp {
             rms,
         })
     }
+
+    #[cfg(target_os = "linux")]
+    pub fn capture_audio(source: CaptureSource, seconds: f32) -> Result<CapturedAudio> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use anyhow::Context;
+
+        let seconds = seconds.clamp(2.0, 15.0);
+        let sample_rate = 48_000usize;
+        let channels = 2usize;
+        let blockalign = channels * 4;
+        let target_bytes = (sample_rate as f32 * seconds).round() as usize * blockalign;
+
+        let device = match source {
+            CaptureSource::Loopback => {
+                let out = Command::new("pactl")
+                    .arg("get-default-sink")
+                    .output()
+                    .context("failed to run pactl get-default-sink")?;
+                let sink = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !out.status.success() || sink.is_empty() {
+                    bail!("no default audio sink found for loopback");
+                }
+                Some(if sink.ends_with(".monitor") {
+                    sink
+                } else {
+                    format!("{sink}.monitor")
+                })
+            }
+            CaptureSource::Mic => Command::new("pactl")
+                .arg("get-default-source")
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|s| !s.is_empty()),
+        };
+
+        let mut cmd = Command::new("parec");
+        cmd.args([
+            "--rate=48000",
+            "--channels=2",
+            "--format=float32le",
+            "--raw",
+            "--latency-msec=40",
+        ]);
+        if let Some(dev) = &device {
+            cmd.arg(format!("--device={dev}"));
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .context("failed to launch parec (install pipewire-pulse or pulseaudio-utils)")?;
+        let mut stdout = child.stdout.take().context("failed to open parec stdout")?;
+
+        let mut raw_bytes = Vec::with_capacity(target_bytes + 4096);
+        let mut buf = [0u8; 4096];
+        let mut capture_start: Option<Instant> = None;
+
+        while raw_bytes.len() < target_bytes {
+            let n = stdout.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if capture_start.is_none() {
+                capture_start = Some(Instant::now());
+            }
+            let remaining = target_bytes - raw_bytes.len();
+            raw_bytes.extend_from_slice(&buf[..n.min(remaining)]);
+        }
+
+        let _ = child.kill();
+        let _ = child.wait();
+
+        if raw_bytes.is_empty() {
+            bail!("no audio frames received from parec");
+        }
+
+        let anchor = capture_start.unwrap_or_else(Instant::now);
+        let mut floats = Vec::with_capacity(raw_bytes.len() / 4);
+        for chunk in raw_bytes.chunks_exact(4) {
+            floats.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+        }
+
+        let mono_16khz = to_mono_16khz_i16_from_f32(&floats, sample_rate as u32, channels as u16);
+        let rms = rms_level(&mono_16khz);
+
+        Ok(CapturedAudio {
+            samples_16khz_mono: mono_16khz,
+            capture_start: anchor,
+            rms,
+        })
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use std::time::Instant;
 

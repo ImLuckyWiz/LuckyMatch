@@ -93,24 +93,23 @@ impl RollingBuffer {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod imp {
-    use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::JoinHandle;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, Result};
+    use anyhow::Result;
     use luckymatch_core::audio::to_mono_16khz_i16_from_f32;
-    use wasapi::{
-        initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
-    };
 
     use super::{CaptureSource, CapturedClip, RollingBuffer};
 
-    const WASAPI_SAMPLE_RATE: usize = 48_000;
-    const WASAPI_CHANNELS: usize = 2;
+    const CAPTURE_SAMPLE_RATE: usize = 48_000;
+    const CAPTURE_CHANNELS: usize = 2;
+    // 48 kHz -> 16 kHz is an exact 3:1 ratio; aligning each conversion batch to
+    // `blockalign * 3` (24 bytes for stereo f32) prevents fractional-frame drift.
+    const QUANTUM_BYTES: usize = CAPTURE_CHANNELS * 4 * 3;
 
     fn reset_level(live_level: Option<&Arc<AtomicU32>>) {
         if let Some(atom) = live_level {
@@ -171,7 +170,7 @@ mod imp {
                 .name("luckymatch-audio-stream".to_string())
                 .spawn(move || {
                     if let Err(err) =
-                        run_wasapi_stream(source, &buf_bg, &stop_bg, live_level.as_ref())
+                        run_capture_stream(source, &buf_bg, &stop_bg, live_level.as_ref())
                     {
                         if let Ok(mut guard) = err_bg.lock() {
                             *guard = Some(err.to_string());
@@ -218,12 +217,19 @@ mod imp {
         }
     }
 
-    fn run_wasapi_stream(
+    #[cfg(windows)]
+    fn run_capture_stream(
         source: CaptureSource,
         buffer: &Mutex<RollingBuffer>,
         stop_flag: &AtomicBool,
         live_level: Option<&Arc<AtomicU32>>,
     ) -> Result<()> {
+        use std::collections::VecDeque;
+        use anyhow::Context;
+        use wasapi::{
+            initialize_mta, DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat,
+        };
+
         reset_level(live_level);
         let _ = initialize_mta();
 
@@ -245,14 +251,11 @@ mod imp {
             32,
             32,
             SampleType::Float,
-            WASAPI_SAMPLE_RATE,
-            WASAPI_CHANNELS,
+            CAPTURE_SAMPLE_RATE,
+            CAPTURE_CHANNELS,
             None,
         );
         let blockalign = desired_format.get_blockalign() as usize;
-        // 48 kHz -> 16 kHz is an exact 3:1 ratio; aligning each conversion batch to
-        // `blockalign * 3` (24 bytes) prevents fractional-frame drift across long streams.
-        let quantum_bytes = blockalign * 3;
 
         let (def_time, _) = audio_client.get_device_period()?;
         let mode = StreamMode::PollingShared {
@@ -286,7 +289,7 @@ mod imp {
                 pending_bytes.extend(sample_queue.drain(..));
                 update_level_from_bytes(&pending_bytes[prev_len..], &mut smoothed_level, live_level);
 
-                let usable = (pending_bytes.len() / quantum_bytes) * quantum_bytes;
+                let usable = (pending_bytes.len() / QUANTUM_BYTES) * QUANTUM_BYTES;
                 if usable > 0 {
                     floats.clear();
                     for chunk in pending_bytes[..usable].chunks_exact(4) {
@@ -294,8 +297,8 @@ mod imp {
                     }
                     let mono_16khz = to_mono_16khz_i16_from_f32(
                         &floats,
-                        WASAPI_SAMPLE_RATE as u32,
-                        WASAPI_CHANNELS as u16,
+                        CAPTURE_SAMPLE_RATE as u32,
+                        CAPTURE_CHANNELS as u16,
                     );
                     pending_bytes.drain(..usable);
 
@@ -314,6 +317,146 @@ mod imp {
 
         let _ = audio_client.stop_stream();
         reset_level(live_level);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn resolve_linux_capture_device(source: CaptureSource) -> Result<Option<String>> {
+        use std::process::Command;
+
+        let arg = match source {
+            CaptureSource::Loopback => "get-default-sink",
+            CaptureSource::Mic => "get-default-source",
+        };
+        let output = Command::new("pactl").arg(arg).output();
+        match output {
+            Ok(out) if out.status.success() => {
+                let name = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if name.is_empty() {
+                    if source == CaptureSource::Loopback {
+                        anyhow::bail!("No default audio output sink found (pactl get-default-sink returned empty)");
+                    }
+                    return Ok(None);
+                }
+                match source {
+                    CaptureSource::Loopback => {
+                        if name.ends_with(".monitor") {
+                            Ok(Some(name))
+                        } else {
+                            Ok(Some(format!("{name}.monitor")))
+                        }
+                    }
+                    CaptureSource::Mic => Ok(Some(name)),
+                }
+            }
+            Ok(out) => {
+                if source == CaptureSource::Loopback {
+                    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                    anyhow::bail!("Failed to query default audio sink via pactl: {err}");
+                }
+                Ok(None)
+            }
+            Err(err) => {
+                if source == CaptureSource::Loopback {
+                    anyhow::bail!(
+                        "pactl not available ({err}); install pipewire-pulse / pulseaudio-utils for System Audio capture"
+                    );
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn run_capture_stream(
+        source: CaptureSource,
+        buffer: &Mutex<RollingBuffer>,
+        stop_flag: &AtomicBool,
+        live_level: Option<&Arc<AtomicU32>>,
+    ) -> Result<()> {
+        use std::io::Read;
+        use std::process::{Command, Stdio};
+        use anyhow::Context;
+
+        reset_level(live_level);
+
+        let device = resolve_linux_capture_device(source)?;
+        let mut cmd = Command::new("parec");
+        cmd.args([
+            "--rate=48000",
+            "--channels=2",
+            "--format=float32le",
+            "--raw",
+            "--latency-msec=40",
+        ]);
+        if let Some(dev) = &device {
+            cmd.arg(format!("--device={dev}"));
+        }
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+
+        let mut child = cmd.spawn().context(
+            "failed to launch `parec` for Linux audio capture (install pipewire-pulse or pulseaudio-utils)",
+        )?;
+        let mut stdout = child
+            .stdout
+            .take()
+            .context("failed to capture parec stdout")?;
+
+        let mut read_buf = [0u8; 4096];
+        let mut pending_bytes: Vec<u8> = Vec::with_capacity(16_384);
+        let mut floats: Vec<f32> = Vec::with_capacity(2048);
+        let mut smoothed_level = 0.0f32;
+
+        while !stop_flag.load(Ordering::Relaxed) {
+            let n = match stdout.read(&mut read_buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(err).context("failed reading audio stream from parec");
+                }
+            };
+
+            let chunk = &read_buf[..n];
+            update_level_from_bytes(chunk, &mut smoothed_level, live_level);
+            pending_bytes.extend_from_slice(chunk);
+
+            let usable = (pending_bytes.len() / QUANTUM_BYTES) * QUANTUM_BYTES;
+            if usable > 0 {
+                floats.clear();
+                for c in pending_bytes[..usable].chunks_exact(4) {
+                    floats.push(f32::from_le_bytes([c[0], c[1], c[2], c[3]]));
+                }
+                let mono_16khz = to_mono_16khz_i16_from_f32(
+                    &floats,
+                    CAPTURE_SAMPLE_RATE as u32,
+                    CAPTURE_CHANNELS as u16,
+                );
+                pending_bytes.drain(..usable);
+
+                if let Ok(mut guard) = buffer.lock() {
+                    guard.push(&mono_16khz);
+                }
+            }
+        }
+
+        let was_stopped = stop_flag.load(Ordering::Relaxed);
+        let _ = child.kill();
+        let output = child.wait_with_output();
+        reset_level(live_level);
+
+        if !was_stopped {
+            if let Ok(out) = output {
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                if !stderr.is_empty() {
+                    anyhow::bail!("Audio capture stream ended: {stderr}");
+                }
+            }
+            anyhow::bail!("Audio capture stream ended unexpectedly");
+        }
+
         Ok(())
     }
 
@@ -355,7 +498,7 @@ mod imp {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicU32};
     use std::sync::Arc;
@@ -384,7 +527,7 @@ mod imp {
         }
 
         pub fn take_error(&self) -> Option<String> {
-            Some("WASAPI capture is only supported on Windows".to_string())
+            Some("Live audio capture is only supported on Windows and Linux".to_string())
         }
 
         pub fn stop(&mut self) {}
@@ -396,7 +539,7 @@ mod imp {
         _cancel: &AtomicBool,
         _live_level: Option<Arc<AtomicU32>>,
     ) -> Result<Option<CapturedClip>> {
-        bail!("WASAPI capture is only supported on Windows")
+        bail!("Live audio capture is only supported on Windows and Linux")
     }
 }
 

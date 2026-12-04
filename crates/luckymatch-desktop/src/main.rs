@@ -10,7 +10,7 @@ mod win32_window;
 
 use gpui::{
     prelude::*, px, size, App, Application, Bounds, Focusable, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions,
+    WindowBounds, WindowDecorations, WindowOptions,
 };
 
 use crate::app_view::LuckyMatchView;
@@ -32,10 +32,17 @@ fn main() {
         .detach();
 
         let bounds = Bounds::centered(None, size(px(560.0), px(720.0)), cx);
+        let window_background = if cfg!(target_os = "linux") {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        };
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
-            window_background: WindowBackgroundAppearance::Opaque,
+            window_background,
+            app_id: Some("luckymatch".to_string()),
+            window_decorations: Some(WindowDecorations::Client),
             is_movable: true,
             is_resizable: true,
             is_minimizable: true,

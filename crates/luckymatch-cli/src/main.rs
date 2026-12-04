@@ -39,7 +39,7 @@ impl From<SourceArg> for CaptureSource {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Capture live audio from Windows WASAPI loopback or microphone, identify, and run karaoke.
+    /// Capture live audio from system loopback or microphone, identify, and run karaoke.
     Listen {
         #[arg(long, value_enum, default_value_t = SourceArg::Loopback)]
         source: SourceArg,

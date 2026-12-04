@@ -54,6 +54,47 @@ jobs:
             dist/luckymatch-windows-x64.zip
             dist/luckymatch-setup-x64.exe
 
+  build-linux:
+    name: Build Linux Desktop & CLI
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libfontconfig1-dev libfreetype-dev libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev libxcb-shape0-dev libxcb-xfixes0-dev libwayland-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binaries
+        run: cargo build --release -p luckymatch-desktop -p luckymatch-cli
+
+      - name: Package Linux tarball
+        run: |
+          mkdir -p dist/luckymatch-linux-x64
+          cp target/release/luckymatch-desktop dist/luckymatch-linux-x64/
+          cp target/release/luckymatch-cli dist/luckymatch-linux-x64/
+          cp packaging/linux/luckymatch.desktop dist/luckymatch-linux-x64/
+          cp packaging/linux/install.sh dist/luckymatch-linux-x64/
+          cp packaging/linux/uninstall.sh dist/luckymatch-linux-x64/
+          chmod +x dist/luckymatch-linux-x64/install.sh dist/luckymatch-linux-x64/uninstall.sh
+          cp assets/branding/play-store-icon-512.png dist/luckymatch-linux-x64/luckymatch.png
+          cp assets/branding/luckymatch-icon.svg dist/luckymatch-linux-x64/luckymatch.svg
+          cp config.example.json dist/luckymatch-linux-x64/
+          cp README.md dist/luckymatch-linux-x64/
+          tar -C dist -czf dist/luckymatch-linux-x64.tar.gz luckymatch-linux-x64
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: luckymatch-linux-x64
+          path: dist/luckymatch-linux-x64.tar.gz
+
   build-android:
     name: Build Android APK
     runs-on: ubuntu-latest
@@ -127,7 +168,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [build-windows, build-android]
+    needs: [build-windows, build-linux, build-android]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
@@ -142,4 +183,5 @@ jobs:
           files: |
             artifacts/luckymatch-windows-x64/luckymatch-setup-x64.exe
             artifacts/luckymatch-windows-x64/luckymatch-windows-x64.zip
+            artifacts/luckymatch-linux-x64/luckymatch-linux-x64.tar.gz
             artifacts/luckymatch-android/luckymatch-android.apk

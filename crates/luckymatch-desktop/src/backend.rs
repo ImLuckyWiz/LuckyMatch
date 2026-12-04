@@ -6,8 +6,10 @@ use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 use image::Frame;
+#[cfg(windows)]
+use luckymatch_core::download_asset_to_file;
 use luckymatch_core::{
-    check_latest_release, download_asset_to_file, LuckyMatchConfig, LuckyMatchEngine, LyricsKind,
+    check_latest_release, LuckyMatchConfig, LuckyMatchEngine, LyricsKind,
     LyricsQuery, LyricsResult, LyricsSource, RecognizedTrack, ReleaseInfo, UpdateCheckResult,
 };
 use smallvec::SmallVec;
@@ -50,10 +52,12 @@ pub enum UpdateState {
     Checking,
     UpToDate,
     Available(ReleaseInfo),
+    #[cfg_attr(not(windows), allow(dead_code))]
     Downloading {
         version: String,
         progress: Option<f32>,
     },
+    #[cfg_attr(not(windows), allow(dead_code))]
     Launching {
         version: String,
     },
@@ -110,6 +114,7 @@ pub enum BackendEvent {
         accent_rgb: (u8, u8, u8),
     },
     UpdateStateChanged(UpdateState),
+    #[cfg_attr(not(windows), allow(dead_code))]
     QuitForUpdate,
 }
 
@@ -772,6 +777,18 @@ impl<'a> WorkerState<'a> {
         }));
     }
 
+    #[cfg(not(windows))]
+    fn start_update_install(&mut self, release: ReleaseInfo) {
+        if let Some(h) = self.update_task.take() {
+            h.abort();
+        }
+        open_url_in_browser(&release.html_url);
+        let _ = self
+            .event_tx
+            .send(BackendEvent::UpdateStateChanged(UpdateState::Idle));
+    }
+
+    #[cfg(windows)]
     fn start_update_install(&mut self, release: ReleaseInfo) {
         if let Some(h) = self.update_task.take() {
             h.abort();

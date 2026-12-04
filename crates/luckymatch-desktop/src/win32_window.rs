@@ -8,6 +8,7 @@ pub(crate) fn clamp_window_opacity(opacity: f32) -> f32 {
     opacity.clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn opacity_to_alpha(opacity: f32) -> u8 {
     (clamp_window_opacity(opacity) * 255.0).round() as u8
 }
@@ -83,9 +84,102 @@ mod imp {
             );
         }
     }
+
+    pub fn uses_gpui_background_opacity(_window: &gpui::Window) -> bool {
+        false
+    }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+mod imp {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{
+        AtomEnum, ClientMessageEvent, ConnectionExt, EventMask, PropMode,
+    };
+    use x11rb::wrapper::ConnectionExt as _;
+
+    use super::clamp_window_opacity;
+
+    fn extract_x11_window(window: &gpui::Window) -> Option<u32> {
+        let handle = HasWindowHandle::window_handle(window).ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Xcb(xcb) => Some(xcb.window.get()),
+            RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window).ok(),
+            _ => None,
+        }
+    }
+
+    pub fn uses_gpui_background_opacity(window: &gpui::Window) -> bool {
+        // X11 supports native whole-window opacity via _NET_WM_WINDOW_OPACITY;
+        // Wayland uses GPUI's transparent window background + root gradient alpha.
+        extract_x11_window(window).is_none()
+    }
+
+    pub fn set_always_on_top(window: &gpui::Window, topmost: bool) {
+        let Some(win_id) = extract_x11_window(window) else {
+            tracing::debug!("always-on-top requested on Wayland; use compositor window menu");
+            return;
+        };
+        let Ok((conn, screen_num)) = x11rb::connect(None) else {
+            return;
+        };
+        let Some(screen) = conn.setup().roots.get(screen_num) else {
+            return;
+        };
+        let root = screen.root;
+        let Ok(wm_state) = conn.intern_atom(false, b"_NET_WM_STATE") else {
+            return;
+        };
+        let Ok(wm_state_above) = conn.intern_atom(false, b"_NET_WM_STATE_ABOVE") else {
+            return;
+        };
+        let (Ok(wm_state), Ok(wm_state_above)) = (wm_state.reply(), wm_state_above.reply()) else {
+            return;
+        };
+
+        let action = if topmost { 1u32 } else { 0u32 };
+        let event = ClientMessageEvent::new(
+            32,
+            win_id,
+            wm_state.atom,
+            [action, wm_state_above.atom, 0, 1, 0],
+        );
+        let mask = EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY;
+        let _ = conn.send_event(false, root, mask, event);
+        let _ = conn.flush();
+    }
+
+    pub fn set_window_opacity(window: &gpui::Window, opacity: f32) {
+        let Some(win_id) = extract_x11_window(window) else {
+            return;
+        };
+        let Ok((conn, _)) = x11rb::connect(None) else {
+            return;
+        };
+        let Ok(atom_cookie) = conn.intern_atom(false, b"_NET_WM_WINDOW_OPACITY") else {
+            return;
+        };
+        let Ok(atom_reply) = atom_cookie.reply() else {
+            return;
+        };
+        let alpha = (clamp_window_opacity(opacity) * (u32::MAX as f32)).round() as u32;
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            win_id,
+            atom_reply.atom,
+            AtomEnum::CARDINAL,
+            &[alpha],
+        );
+        let _ = conn.flush();
+    }
+
+    pub fn start_window_drag(window: &gpui::Window) {
+        window.start_window_move();
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn set_always_on_top(_window: &gpui::Window, _topmost: bool) {}
 
@@ -94,9 +188,15 @@ mod imp {
     pub fn start_window_drag(window: &gpui::Window) {
         window.start_window_move();
     }
+
+    pub fn uses_gpui_background_opacity(_window: &gpui::Window) -> bool {
+        true
+    }
 }
 
-pub use imp::{set_always_on_top, set_window_opacity, start_window_drag};
+pub use imp::{
+    set_always_on_top, set_window_opacity, start_window_drag, uses_gpui_background_opacity,
+};
 
 #[cfg(test)]
 mod tests {

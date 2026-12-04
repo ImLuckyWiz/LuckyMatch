@@ -2468,6 +2468,16 @@ impl Render for LuckyMatchView {
             && !self.settings_open
             && !self.provider_menu_open);
 
+        let bg_alpha = if win32_window::uses_gpui_background_opacity(window) {
+            win32_window::clamp_window_opacity(self.settings.active_opacity(self.compact_mode))
+        } else {
+            1.0
+        };
+        let mut top_bg = self.backdrop_top();
+        top_bg.a *= bg_alpha;
+        let mut bottom_bg = rgb(0x080a0f);
+        bottom_bg.a *= bg_alpha;
+
         div()
             .id("luckymatch-root")
             .relative()
@@ -2484,8 +2494,8 @@ impl Render for LuckyMatchView {
             .flex_col()
             .bg(linear_gradient(
                 180.,
-                linear_color_stop(self.backdrop_top(), 0.),
-                linear_color_stop(rgb(0x080a0f), 1.),
+                linear_color_stop(top_bg, 0.),
+                linear_color_stop(bottom_bg, 1.),
             ))
             .text_color(rgb(0xffffff))
             .child(self.render_titlebar(cx))
