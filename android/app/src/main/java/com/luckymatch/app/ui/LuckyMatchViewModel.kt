@@ -19,6 +19,7 @@ import com.luckymatch.app.update.ReleaseInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -563,6 +564,21 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
 
     fun setSource(source: CaptureSource) {
         _uiState.update { it.copy(source = source) }
+        if (source == CaptureSource.INTERNAL_AUDIO) {
+            autoSyncJob?.cancel()
+            autoSyncJob = null
+            awaitingNextSong = false
+            nextSongSilenceRetry = false
+            if (identifyJob?.isActive == true && !identifyIsManual) {
+                identifyJob?.cancel()
+                identifyJob = null
+                _uiState.update {
+                    it.copy(audioLevel = 0f, status = RecognitionStatus.Idle)
+                }
+            }
+        } else {
+            scheduleAutoSyncForCurrentState()
+        }
     }
 
     fun toggleAutoSync(enabled: Boolean) {
@@ -589,6 +605,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         autoSyncJob?.cancel()
         val state = _uiState.value
         if (!state.autoSync || state.track == null || state.isPaused) return
+        if (state.source == CaptureSource.INTERNAL_AUDIO) return
         autoSyncJob = viewModelScope.launch {
             delay(delayMs)
             val latest = _uiState.value
@@ -606,6 +623,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         autoSyncJob?.cancel()
         val state = _uiState.value
         if (!state.autoSync || state.track == null || state.isPaused) return
+        if (state.source == CaptureSource.INTERNAL_AUDIO) return
 
         val nowMs = SystemClock.elapsedRealtime()
         val pos = clock?.positionAt(nowMs, state.manualOffsetSec) ?: state.currentPosSec
@@ -741,7 +759,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
                 syncSnapshot = snap,
             )
         }
-        if (state.autoSync && !songEndTriggered && identifyJob?.isActive != true) {
+        if (state.autoSync && state.source != CaptureSource.INTERNAL_AUDIO && !songEndTriggered && identifyJob?.isActive != true) {
             val trigger = computeSongEndTriggerSec(state.track, state.lyrics)
             if (trigger != null && pos >= trigger) {
                 songEndTriggered = true
@@ -757,6 +775,9 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         identifyIsManual = false
         awaitingNextSong = false
         nextSongSilenceRetry = false
+        if (_uiState.value.source == CaptureSource.INTERNAL_AUDIO || MediaProjectionService.isProjectionActive) {
+            MediaProjectionService.stopProjection(getApplication<Application>().applicationContext)
+        }
         _uiState.update {
             it.copy(
                 audioLevel = 0f,
@@ -766,10 +787,35 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         scheduleAutoSyncForCurrentState()
     }
 
+    fun reportCaptureError(message: String) {
+        _uiState.update {
+            it.copy(
+                audioLevel = 0f,
+                status = RecognitionStatus.Error(message),
+            )
+        }
+    }
+
+    fun onInternalAudioProjectionStopped() {
+        val state = _uiState.value
+        if (state.source == CaptureSource.INTERNAL_AUDIO && identifyJob?.isActive == true) {
+            identifyJob?.cancel()
+            identifyJob = null
+            identifyIsManual = false
+            _uiState.update {
+                it.copy(
+                    audioLevel = 0f,
+                    status = RecognitionStatus.Error("Internal audio permission stopped"),
+                )
+            }
+        }
+    }
+
     fun identifyNow(isManual: Boolean = true) {
-        if (identifyJob?.isActive == true) {
+        val previousJob = identifyJob
+        if (previousJob?.isActive == true) {
             if (isManual && !identifyIsManual) {
-                identifyJob?.cancel()
+                previousJob.cancel()
             } else {
                 return
             }
@@ -777,7 +823,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
 
         val source = _uiState.value.source
 
-        if (source == CaptureSource.INTERNAL_AUDIO && MediaProjectionService.activeProjection == null) {
+        if (source == CaptureSource.INTERNAL_AUDIO && !MediaProjectionService.isProjectionActive) {
             _uiState.update {
                 it.copy(status = RecognitionStatus.Error("Grant internal audio capture permission first"))
             }
@@ -790,6 +836,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         }
         identifyIsManual = isManual
         identifyJob = viewModelScope.launch(Dispatchers.IO) {
+            previousJob?.cancelAndJoin()
             if (isManual) {
                 runProgressiveIdentify(source)
             } else {
@@ -799,16 +846,17 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     private fun startNextSongIdentify(prevPosSec: Double, isSilenceRetry: Boolean) {
-        if (identifyJob?.isActive == true) {
+        val previousJob = identifyJob
+        if (previousJob?.isActive == true) {
             if (!identifyIsManual) {
-                identifyJob?.cancel()
+                previousJob.cancel()
             } else {
                 return
             }
         }
 
         val source = _uiState.value.source
-        if (source == CaptureSource.INTERNAL_AUDIO && MediaProjectionService.activeProjection == null) {
+        if (source == CaptureSource.INTERNAL_AUDIO && !MediaProjectionService.isProjectionActive) {
             _uiState.update {
                 it.copy(status = RecognitionStatus.Error("Grant internal audio capture permission first"))
             }
@@ -825,6 +873,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
             NEXT_SONG_INITIAL_SILENCE_TIMEOUT_SEC
         }
         identifyJob = viewModelScope.launch(Dispatchers.IO) {
+            previousJob?.cancelAndJoin()
             runNextSongIdentify(source, prevPosSec, silenceTimeout)
         }
     }
@@ -841,6 +890,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         var matchedPair: Pair<FfiRecognizedTrack, Long>? = null
         val outcome = try {
             AudioCaptureManager.captureProgressive(
+                context = getApplication<Application>().applicationContext,
                 source = source,
                 silenceRmsThreshold = SILENCE_RMS_THRESHOLD,
                 onAudioLevel = { level ->
@@ -916,7 +966,11 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         val captured = try {
-            AudioCaptureManager.captureClip(source, AUTO_SYNC_CAPTURE_SECONDS) { level ->
+            AudioCaptureManager.captureClip(
+                context = getApplication<Application>().applicationContext,
+                source = source,
+                seconds = AUTO_SYNC_CAPTURE_SECONDS,
+            ) { level ->
                 _uiState.update { it.copy(audioLevel = level) }
             }
         } catch (e: CancellationException) {
@@ -991,6 +1045,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         var matchedPair: Pair<FfiRecognizedTrack, Long>? = null
         val outcome = try {
             AudioCaptureManager.captureProgressive(
+                context = getApplication<Application>().applicationContext,
                 source = source,
                 silenceRmsThreshold = SILENCE_RMS_THRESHOLD,
                 silenceTimeoutSeconds = silenceTimeoutSec,
@@ -1271,6 +1326,7 @@ class LuckyMatchViewModel(application: Application) : AndroidViewModel(applicati
         updateJob?.cancel()
         autoSyncJob?.cancel()
         identifyJob?.cancel()
+        MediaProjectionService.stopProjection(getApplication<Application>().applicationContext)
         client.close()
         super.onCleared()
     }

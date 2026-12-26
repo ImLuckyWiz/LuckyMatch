@@ -943,15 +943,23 @@ private fun WelcomeCard(
             textAlign = TextAlign.Center,
         )
         Text(
-            text = if (isBusy) {
-                "Tap ♪ to cancel"
-            } else {
-                "Source: ${source.label} • Auto-Sync ${if (autoSync) "ON" else "OFF"}"
+            text = when {
+                isBusy -> "Tap ♪ to cancel"
+                source == CaptureSource.INTERNAL_AUDIO -> "Source: ${source.label} • Tap ♪ to identify each song"
+                else -> "Source: ${source.label} • Auto-Sync ${if (autoSync) "ON" else "OFF"}"
             },
             fontSize = 13.sp,
             color = Color.White.copy(alpha = 0.6f),
             textAlign = TextAlign.Center,
         )
+        if (!isBusy && status is RecognitionStatus.SilentAudio && source == CaptureSource.INTERNAL_AUDIO) {
+            Text(
+                text = "No system audio heard — ensure media is playing (some DRM apps block capture; switch to Microphone if needed)",
+                fontSize = 12.sp,
+                color = Color(0xFFFBBF24).copy(alpha = 0.85f),
+                textAlign = TextAlign.Center,
+            )
+        }
     }
 }
 

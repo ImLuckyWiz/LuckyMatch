@@ -3,6 +3,26 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+val workspaceVersion: String = run {
+    val overrideProp = providers.gradleProperty("luckymatchVersion").orNull?.trim()
+    if (!overrideProp.isNullOrEmpty()) return@run overrideProp
+
+    val cargoToml = rootProject.file("../Cargo.toml")
+    if (cargoToml.exists()) {
+        var inWorkspacePackage = false
+        for (rawLine in cargoToml.readLines()) {
+            val line = rawLine.trim()
+            if (line.startsWith("[")) {
+                inWorkspacePackage = line == "[workspace.package]"
+            } else if (inWorkspacePackage) {
+                val match = Regex("""^version\s*=\s*"([^"]+)"""").find(line)
+                if (match != null) return@run match.groupValues[1]
+            }
+        }
+    }
+    error("Could not determine workspace version from ../Cargo.toml")
+}
+
 android {
     namespace = "com.luckymatch.app"
     compileSdk = 35
@@ -11,8 +31,8 @@ android {
         applicationId = "com.luckymatch.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.4.0"
+        versionCode = 10
+        versionName = workspaceVersion
     }
 
     signingConfigs {
@@ -74,4 +94,6 @@ dependencies {
 
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("androidx.palette:palette-ktx:1.0.0")
+
+    testImplementation("junit:junit:4.13.2")
 }

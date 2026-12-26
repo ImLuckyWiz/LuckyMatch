@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.media.projection.MediaProjectionConfig
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
@@ -30,7 +31,14 @@ class MainActivity : ComponentActivity() {
 
     private val viewModel: LuckyMatchViewModel by viewModels()
     private var pendingIdentifyAfterPermission = false
+    private var pendingSourceAfterMicPermission: CaptureSource? = null
     private var pendingInstallApk: File? = null
+
+    private val projectionStoppedListener: () -> Unit = {
+        runOnUiThread {
+            viewModel.onInternalAudioProjectionStopped()
+        }
+    }
 
     private val unknownSourcesLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -45,14 +53,28 @@ class MainActivity : ComponentActivity() {
     private val requestMicPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
+        val targetSource = pendingSourceAfterMicPermission ?: CaptureSource.MIC
+        val shouldIdentify = pendingIdentifyAfterPermission
+        pendingSourceAfterMicPermission = null
+
         if (granted) {
-            viewModel.setSource(CaptureSource.MIC)
-            if (pendingIdentifyAfterPermission) {
-                pendingIdentifyAfterPermission = false
-                viewModel.identifyNow()
+            when (targetSource) {
+                CaptureSource.MIC -> {
+                    pendingIdentifyAfterPermission = false
+                    viewModel.setSource(CaptureSource.MIC)
+                    if (shouldIdentify) {
+                        viewModel.identifyNow()
+                    }
+                }
+                CaptureSource.INTERNAL_AUDIO -> {
+                    ensureInternalAudioProjection(startIdentify = shouldIdentify)
+                }
             }
         } else {
             pendingIdentifyAfterPermission = false
+            if (targetSource == CaptureSource.INTERNAL_AUDIO) {
+                viewModel.reportCaptureError("Microphone permission is required for internal audio capture")
+            }
         }
     }
 
@@ -60,15 +82,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == RESULT_OK && result.data != null) {
-            MediaProjectionService.onProjectionReady = { ready ->
-                if (ready) {
-                    viewModel.setSource(CaptureSource.INTERNAL_AUDIO)
-                    if (pendingIdentifyAfterPermission) {
+            MediaProjectionService.onProjectionReady = { ready, error ->
+                runOnUiThread {
+                    if (ready) {
+                        viewModel.setSource(CaptureSource.INTERNAL_AUDIO)
+                        if (pendingIdentifyAfterPermission) {
+                            pendingIdentifyAfterPermission = false
+                            viewModel.identifyNow()
+                        }
+                    } else {
                         pendingIdentifyAfterPermission = false
-                        viewModel.identifyNow()
+                        viewModel.reportCaptureError(error ?: "Failed to start internal audio capture")
                     }
-                } else {
-                    pendingIdentifyAfterPermission = false
                 }
             }
             val svcIntent = Intent(this, MediaProjectionService::class.java).apply {
@@ -88,6 +113,8 @@ class MainActivity : ComponentActivity() {
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
         )
+
+        MediaProjectionService.onProjectionStopped = projectionStoppedListener
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -124,6 +151,10 @@ class MainActivity : ComponentActivity() {
     private fun ensureSourceAndRun(source: CaptureSource, startIdentify: Boolean) {
         when (source) {
             CaptureSource.MIC -> {
+                if (MediaProjectionService.isProjectionActive) {
+                    MediaProjectionService.stopProjection(this)
+                }
+
                 val granted = ContextCompat.checkSelfPermission(
                     this,
                     Manifest.permission.RECORD_AUDIO
@@ -133,20 +164,53 @@ class MainActivity : ComponentActivity() {
                     viewModel.setSource(CaptureSource.MIC)
                     if (startIdentify) viewModel.identifyNow()
                 } else {
+                    pendingSourceAfterMicPermission = CaptureSource.MIC
                     pendingIdentifyAfterPermission = startIdentify
                     requestMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 }
             }
             CaptureSource.INTERNAL_AUDIO -> {
-                if (MediaProjectionService.activeProjection != null) {
-                    viewModel.setSource(CaptureSource.INTERNAL_AUDIO)
-                    if (startIdentify) viewModel.identifyNow()
-                } else {
-                    pendingIdentifyAfterPermission = startIdentify
-                    val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                    requestProjectionLauncher.launch(mgr.createScreenCaptureIntent())
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+                    viewModel.reportCaptureError("Internal audio requires Android 10 or newer")
+                    return
                 }
+
+                if (!startIdentify) {
+                    // Defer MediaProjection prompt until the user actually starts recognition.
+                    viewModel.setSource(CaptureSource.INTERNAL_AUDIO)
+                    return
+                }
+
+                val micGranted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+
+                if (!micGranted) {
+                    pendingSourceAfterMicPermission = CaptureSource.INTERNAL_AUDIO
+                    pendingIdentifyAfterPermission = true
+                    requestMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    return
+                }
+
+                ensureInternalAudioProjection(startIdentify = true)
             }
+        }
+    }
+
+    private fun ensureInternalAudioProjection(startIdentify: Boolean) {
+        if (MediaProjectionService.isProjectionActive) {
+            viewModel.setSource(CaptureSource.INTERNAL_AUDIO)
+            if (startIdentify) viewModel.identifyNow()
+        } else {
+            pendingIdentifyAfterPermission = startIdentify
+            val mgr = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+            val captureIntent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                mgr.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+            } else {
+                mgr.createScreenCaptureIntent()
+            }
+            requestProjectionLauncher.launch(captureIntent)
         }
     }
 
@@ -174,9 +238,11 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (MediaProjectionService.onProjectionStopped === projectionStoppedListener) {
+            MediaProjectionService.onProjectionStopped = null
+        }
         if (isFinishing) {
-            MediaProjectionService.releaseProjection()
-            stopService(Intent(this, MediaProjectionService::class.java))
+            MediaProjectionService.stopProjection(this)
         }
         super.onDestroy()
     }
